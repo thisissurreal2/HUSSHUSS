@@ -39,3 +39,11 @@ test('custom rest durations accept 15 to 600 seconds and reject out-of-range val
   assert.equal(workoutStorage.isAppData({ ...base, restDurationSeconds: 14, timerRemainingSeconds: 14 }), false)
   assert.equal(workoutStorage.isAppData({ ...base, restDurationSeconds: 601, timerRemainingSeconds: 601 }), false)
 })
+
+
+test('custom timer form validates each field and rejects invalid combined durations', async () => {
+  const { parseCustomRestDuration } = await vite.ssrLoadModule('/src/restDuration.ts')
+  for (const [minutes, seconds, expected] of [['', '15', 15], ['1', '30', 90], ['10', '', 600], ['9', '59', 599], ['0', '14', null], ['10', '1', null], ['1', '60', null], ['-1', '90', null], ['1.5', '0', null], ['1', '0.5', null], ['x', '30', null], ['', '', null]]) {
+    assert.equal(parseCustomRestDuration(minutes, seconds), expected)
+  }
+})

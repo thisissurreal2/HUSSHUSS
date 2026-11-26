@@ -1,7 +1,7 @@
 import { useState, type FormEvent } from 'react'
 import type { Workout } from './workouts'
 import type { ActiveWorkout } from './workoutStorage'
-import { getTrainingRecommendation, createScaledWorkout, recoveryActivities, type RecoveryActivity, type RecoverySession } from './readinessTraining'
+import { getTrainingRecommendation, createScaledWorkout, readinessRangeLabels, recoveryActivities, type RecoveryActivity, type RecoverySession } from './readinessTraining'
 import type { ReadinessCheckIn } from './readiness'
 
 export function ReadinessDecisionPanel({ checkIn, workout, activeWorkout, onOpenCheckIn, onStartScaled, onSaveRecovery }: {
@@ -13,6 +13,16 @@ export function ReadinessDecisionPanel({ checkIn, workout, activeWorkout, onOpen
   onSaveRecovery: (activity: RecoveryActivity, duration: number | null, notes: string) => Promise<boolean>
 }) {
   const recommendation = getTrainingRecommendation(checkIn)
+  const scheduledRest = !workout && !activeWorkout
+  let heading: string = recommendation.label
+  let explanation = recommendation.explanation
+  if (scheduledRest) {
+    if (checkIn) heading = 'Scheduled rest day'
+    explanation = 'Today is a rest day in your gym plan. You can still check in or log recovery.'
+  } else if (activeWorkout && recommendation.category === 'ready') {
+    heading = 'Workout in progress'
+    explanation = 'Your check-in is in the ready range. You can continue your saved session when you feel ready.'
+  }
   const [recoveryOpen, setRecoveryOpen] = useState(false)
   const [recoverySaved, setRecoverySaved] = useState(false)
   const scaled = recommendation.category === 'caution' && workout ? createScaledWorkout(workout) : null
@@ -21,25 +31,25 @@ export function ReadinessDecisionPanel({ checkIn, workout, activeWorkout, onOpen
 
   return <section className={`readiness-decision readiness-decision-${recommendation.category}`} aria-labelledby="readiness-recommendation-title">
     <div className="readiness-decision-top">
-      <div><span className="eyebrow">TODAY’S TRAINING CALL</span><h2 id="readiness-recommendation-title">{recommendation.label}</h2><p>{recommendation.explanation}</p></div>
+      <div><span className="eyebrow">TODAY’S TRAINING CALL</span><h2 id="readiness-recommendation-title">{heading}</h2><p>{explanation}</p></div>
       <strong className="readiness-decision-score">{checkIn ? checkIn.score : '—'}<small>{checkIn ? '/100' : 'NO CHECK-IN'}</small></strong>
     </div>
-    {checkIn ? <div className="readiness-decision-meta"><b>{recommendation.category === 'ready' ? 'READY TO TRAIN' : recommendation.category === 'caution' ? 'TRAIN WITH CAUTION' : 'RECOVERY RANGE'}</b><span>{recommendation.factors.join(' · ')}</span></div> : null}
+    {checkIn && recommendation.category !== 'missing' ? <div className="readiness-decision-meta"><b>{readinessRangeLabels[recommendation.category]}</b><span>{recommendation.factors.join(' · ')}</span></div> : null}
     <button className="button-text readiness-checkin-link" type="button" onClick={onOpenCheckIn}>{checkIn ? 'View / edit today’s check-in' : 'Complete today’s check-in'} <span aria-hidden="true">→</span></button>
     {recommendation.category === 'caution' && scaled && workout && <div className="readiness-adjustment">
       <div className="readiness-adjustment-heading"><div><span className="eyebrow">OPTIONAL · YOU CHOOSE</span><h3>Scale back today’s session</h3></div><span>{originalSets} → {scaledSets} working sets</span></div>
       <p>Trim accessory volume first and keep every movement. Weights stay unchanged; your last logged performance is shown when available. Skip failure sets and adjust the load yourself if needed.</p>
-      <div className="readiness-compare"><div><b>PLANNED · {originalSets} SETS</b>{workout.exercises.map((exercise) => <span key={exercise.id}>{exercise.name}<strong>{exercise.targetSets} sets</strong></span>)}</div><div><b>SCALED · {scaledSets} SETS</b>{scaled.exercises.map((exercise) => <span key={exercise.id}>{exercise.name}<strong>{exercise.targetSets} sets</strong></span>)}</div></div>
+      <div className="readiness-compare"><div><b>PLANNED · {originalSets} SETS</b>{workout.exercises.map((exercise, slotIndex) => <span key={`${slotIndex}:${exercise.id}`}>{exercise.name}<strong>{exercise.targetSets} sets</strong></span>)}</div><div><b>SCALED · {scaledSets} SETS</b>{scaled.exercises.map((exercise, slotIndex) => <span key={`${slotIndex}:${exercise.id}`}>{exercise.name}<strong>{exercise.targetSets} sets</strong></span>)}</div></div>
       {activeWorkout ? <p className="readiness-action-note">Your in-progress workout is unchanged. The scaled plan is only available before starting a session.</p>
         : <button className="button-primary readiness-apply-button" type="button" onClick={onStartScaled}>Use scaled plan for this session</button>}
     </div>}
     {recommendation.category === 'recovery' && <div className="readiness-recovery-action">
       {activeWorkout ? <p className="readiness-action-note">Your in-progress workout is unchanged. Finish or cancel it yourself before choosing something else.</p>
-        : <button className="button-secondary" type="button" onClick={() => setRecoveryOpen((open) => !open)}>{recoveryOpen ? 'Close recovery options' : 'Choose a recovery day'}</button>}
+        : <button className="button-secondary" type="button" onClick={() => setRecoveryOpen((open) => !open)}>{recoveryOpen ? 'Close recovery options' : scheduledRest ? 'Log rest or gentle activity' : 'Choose a recovery day'}</button>}
       {recoveryOpen && !activeWorkout && <RecoveryEntryForm onSave={async (activity, duration, notes) => { const saved = await onSaveRecovery(activity, duration, notes); if (saved) { setRecoveryOpen(false); setRecoverySaved(true) } return saved }} />}
     </div>}
     {recommendation.category !== 'recovery' && <div className="readiness-recovery-action">
-      {activeWorkout ? null : <button className="button-text" type="button" onClick={() => setRecoveryOpen((open) => !open)}>{recoveryOpen ? 'Close recovery options' : 'Prefer a recovery day? Log rest or gentle activity'}</button>}
+      {activeWorkout ? null : <button className="button-text" type="button" onClick={() => setRecoveryOpen((open) => !open)}>{recoveryOpen ? 'Close recovery options' : scheduledRest ? 'Log rest or gentle activity' : 'Prefer a recovery day? Log rest or gentle activity'}</button>}
       {recoveryOpen && !activeWorkout && <RecoveryEntryForm onSave={async (activity, duration, notes) => { const saved = await onSaveRecovery(activity, duration, notes); if (saved) { setRecoveryOpen(false); setRecoverySaved(true) } return saved }} />}
     </div>}
     {recoverySaved && <p className="recovery-saved-note" role="status">Recovery day saved to your separate recovery history. The weekday plan and XP are unchanged.</p>}

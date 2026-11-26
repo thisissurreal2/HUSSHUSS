@@ -1,9 +1,9 @@
+import { MAX_BACKUP_FILE_BYTES, utf8SizeWithin } from './backupLimits'
 import { isAthleticData, readAthleticData, ATHLETIC_STORAGE_KEY, type AthleticData } from './athleticStorage'
 import { isMeasurementData, MEASUREMENT_STORAGE_KEY, type MeasurementData } from './measurementStorage'
 import { createInitialData, isAppData, normalizeAppData, readAppData, STORAGE_KEY, type AppData } from './workoutStorage'
 import { readMeasurementData } from './measurementStorage'
-import { queueLocalSnapshots } from './localSyncQueue'
-import { readConsistentPrimarySnapshots } from './localDatabase'
+import { readConsistentPrimarySnapshots, readRestorePoint, restorePrimarySnapshots, type LocalRevisions } from './localDatabase'
 
 export const BACKUP_FORMAT = 'husshuss-backup'
 export const BACKUP_VERSION = 2
@@ -11,6 +11,7 @@ export const BACKUP_VERSION = 2
 const ENCRYPTED_BACKUP_VERSION = 1
 export const ENCRYPTED_BACKUP_FORMAT = 'husshuss-encrypted-backup'
 export const ENCRYPTION_ITERATIONS = 600_000
+export { MAX_BACKUP_FILE_BYTES } from './backupLimits'
 export const RESTORE_SAFETY_KEY = 'husshuss.restore-safety.v1'
 
 function encryptionAadPrefix(version: number): string { return `${ENCRYPTED_BACKUP_FORMAT}\n${version}\nAES-256-GCM\nPBKDF2-SHA-256` }
@@ -48,23 +49,27 @@ function isStoredValue(value: unknown): value is string | null {
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
-  let binary = ''
-  for (const byte of bytes) binary += String.fromCharCode(byte)
-  return btoa(binary)
+  const parts: string[] = []
+  // A multiple of three keeps Base64 padding confined to the final chunk.
+  const chunkBytes = 24_576
+  for (let offset = 0; offset < bytes.length; offset += chunkBytes) {
+    parts.push(btoa(String.fromCharCode(...bytes.subarray(offset, offset + chunkBytes))))
+  }
+  return parts.join('')
 }
 
-function base64ToBytes(value: string): Uint8Array {
+function base64ToBytes(value: string): Uint8Array<ArrayBuffer> {
   const binary = atob(value)
-  return Uint8Array.from(binary, (character) => character.charCodeAt(0))
+  const bytes = new Uint8Array(binary.length)
+  for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index)
+  return bytes
 }
 
-function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
-  const buffer = new ArrayBuffer(bytes.byteLength)
-  new Uint8Array(buffer).set(bytes)
-  return buffer
+function requireImportableSize(bytes: number): void {
+  if (bytes > MAX_BACKUP_FILE_BYTES) throw new Error('This backup is too large to import (maximum 50 MB).')
 }
 
-function encryptionAad(salt: string, iv: string, iterations: number, version: number): Uint8Array {
+function encryptionAad(salt: string, iv: string, iterations: number, version: number): Uint8Array<ArrayBuffer> {
   return encoder.encode(`${encryptionAadPrefix(version)}\n${iterations}\n${salt}\n${iv}`)
 }
 
@@ -128,7 +133,7 @@ async function createBundle(): Promise<BackupBundle> {
     version: BACKUP_VERSION,
     exportedAt: new Date().toISOString(),
     data: {
-      workouts: { ...(snapshots.workouts as AppData), extrasSessions: (snapshots.workouts as AppData).extrasSessions ?? [], extrasFavourites: (snapshots.workouts as AppData).extrasFavourites ?? [], readiness: (snapshots.workouts as AppData).readiness ?? [], recoverySessions: (snapshots.workouts as AppData).recoverySessions ?? [], jinGuSessions: (snapshots.workouts as AppData).jinGuSessions ?? [], activeJinGuSession: (snapshots.workouts as AppData).activeJinGuSession ?? null, jinGuHorseStanceTargetSeconds: (snapshots.workouts as AppData).jinGuHorseStanceTargetSeconds ?? 20, jinGuHorseStanceTargetChangedAt: (snapshots.workouts as AppData).jinGuHorseStanceTargetChangedAt ?? null, isoTeFleSessions: (snapshots.workouts as AppData).isoTeFleSessions ?? [], activeIsoTeFleSession: (snapshots.workouts as AppData).activeIsoTeFleSession ?? null, isoTeFleSchedule: (snapshots.workouts as AppData).isoTeFleSchedule ?? [] },
+      workouts: normalizeAppData(snapshots.workouts)!,
       measurements: snapshots.measurements,
       athletic: snapshots.athletic,
     },
@@ -137,7 +142,9 @@ async function createBundle(): Promise<BackupBundle> {
 
 export async function createPlainBackup(): Promise<string> {
   const text = JSON.stringify(await createBundle(), null, 2)
-  if (text.length > 50_000_000) throw new Error('This backup is too large to export (maximum 50 MB).')
+  if (utf8SizeWithin(text, MAX_BACKUP_FILE_BYTES) > MAX_BACKUP_FILE_BYTES) {
+    throw new Error('This backup is too large to export (maximum 50 MB).')
+  }
   return text
 }
 
@@ -152,24 +159,6 @@ async function encryptBundle(bundle: BackupBundle, passphrase: string): Promise<
   const saltText = bytesToBase64(salt)
   const ivText = bytesToBase64(iv)
   const plainText = JSON.stringify(bundle, null, 2)
-  if (plainText.length > 50_000_000) throw new Error('This backup is too large to export (maximum 50 MB).')
-  const material = await crypto.subtle.importKey('raw', toArrayBuffer(encoder.encode(passphrase)), 'PBKDF2', false, ['deriveKey'])
-  const key = await crypto.subtle.deriveKey(
-    { name: 'PBKDF2', hash: 'SHA-256', salt: toArrayBuffer(salt), iterations: ENCRYPTION_ITERATIONS },
-    material,
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['encrypt'],
-  )
-  const encrypted = await crypto.subtle.encrypt(
-    {
-      name: 'AES-GCM',
-      iv: toArrayBuffer(iv),
-      additionalData: toArrayBuffer(encryptionAad(saltText, ivText, ENCRYPTION_ITERATIONS, ENCRYPTED_BACKUP_VERSION)),
-    },
-    key,
-    toArrayBuffer(encoder.encode(plainText)),
-  )
   const result: EncryptedBackup = {
     format: ENCRYPTED_BACKUP_FORMAT,
     version: ENCRYPTED_BACKUP_VERSION,
@@ -178,9 +167,36 @@ async function encryptBundle(bundle: BackupBundle, passphrase: string): Promise<
     iterations: ENCRYPTION_ITERATIONS,
     salt: saltText,
     iv: ivText,
-    ciphertext: bytesToBase64(new Uint8Array(encrypted)),
+    ciphertext: '',
   }
-  return JSON.stringify(result, null, 2)
+  // The envelope is ASCII. AES-GCM appends a 128-bit tag and Base64 rounds up to groups of four.
+  const envelopeBytes = JSON.stringify(result, null, 2).length
+  const maxPlaintextBytes = Math.floor((MAX_BACKUP_FILE_BYTES - envelopeBytes) / 4) * 3 - 16
+  const sizeError = 'This encrypted backup would exceed the 50 MB import limit. No file was created.'
+  if (utf8SizeWithin(plainText, maxPlaintextBytes) > maxPlaintextBytes) throw new Error(sizeError)
+
+  const material = await crypto.subtle.importKey('raw', encoder.encode(passphrase), 'PBKDF2', false, ['deriveKey'])
+  const key = await crypto.subtle.deriveKey(
+    { name: 'PBKDF2', hash: 'SHA-256', salt, iterations: ENCRYPTION_ITERATIONS },
+    material,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt'],
+  )
+  const encrypted = await crypto.subtle.encrypt(
+    {
+      name: 'AES-GCM',
+      iv,
+      additionalData: encryptionAad(saltText, ivText, ENCRYPTION_ITERATIONS, ENCRYPTED_BACKUP_VERSION),
+      tagLength: 128,
+    },
+    key,
+    encoder.encode(plainText),
+  )
+  result.ciphertext = bytesToBase64(new Uint8Array(encrypted))
+  const text = JSON.stringify(result, null, 2)
+  if (text.length > MAX_BACKUP_FILE_BYTES) throw new Error(sizeError)
+  return text
 }
 
 function bytesToHex(bytes: Uint8Array): string {
@@ -201,10 +217,8 @@ export async function createEncryptedBackupWithFingerprint(
   passphrase: string,
 ): Promise<{ encryptedBackup: string; localFingerprint: string }> {
   const bundle = await createBundle()
-  const [encryptedBackup, localFingerprint] = await Promise.all([
-    encryptBundle(bundle, passphrase),
-    fingerprintBackupData(bundle.data),
-  ])
+  const encryptedBackup = await encryptBundle(bundle, passphrase)
+  const localFingerprint = await fingerprintBackupData(bundle.data)
   return { encryptedBackup, localFingerprint }
 }
 
@@ -213,8 +227,13 @@ export async function createEncryptedBackup(passphrase: string): Promise<string>
   return encryptBundle(bundle, passphrase)
 }
 
+export async function parseBackupFile(file: Pick<File, 'size' | 'text'>, passphrase: string): Promise<BackupBundle> {
+  requireImportableSize(file.size)
+  return parseBackup(await file.text(), passphrase)
+}
+
 export async function parseBackup(text: string, passphrase: string): Promise<BackupBundle> {
-  if (text.length > 50_000_000) throw new Error('This backup is too large to import (maximum 50 MB).')
+  requireImportableSize(utf8SizeWithin(text, MAX_BACKUP_FILE_BYTES))
   if (passphrase.length > 1024) throw new Error('The backup passphrase must be no more than 1,024 characters.')
   let parsed: unknown
   try {
@@ -228,9 +247,9 @@ export async function parseBackup(text: string, passphrase: string): Promise<Bac
     const crypto = requireCrypto()
     const salt = base64ToBytes(parsed.salt)
     const iv = base64ToBytes(parsed.iv)
-    const material = await crypto.subtle.importKey('raw', toArrayBuffer(encoder.encode(passphrase)), 'PBKDF2', false, ['deriveKey'])
+    const material = await crypto.subtle.importKey('raw', encoder.encode(passphrase), 'PBKDF2', false, ['deriveKey'])
     const key = await crypto.subtle.deriveKey(
-      { name: 'PBKDF2', hash: 'SHA-256', salt: toArrayBuffer(salt), iterations: parsed.iterations },
+      { name: 'PBKDF2', hash: 'SHA-256', salt, iterations: parsed.iterations },
       material,
       { name: 'AES-GCM', length: 256 },
       false,
@@ -241,11 +260,11 @@ export async function parseBackup(text: string, passphrase: string): Promise<Bac
       decrypted = await crypto.subtle.decrypt(
         {
           name: 'AES-GCM',
-          iv: toArrayBuffer(iv),
-          additionalData: toArrayBuffer(encryptionAad(parsed.salt, parsed.iv, parsed.iterations, parsed.version)),
+          iv,
+          additionalData: encryptionAad(parsed.salt, parsed.iv, parsed.iterations, parsed.version),
         },
         key,
-        toArrayBuffer(base64ToBytes(parsed.ciphertext)),
+        base64ToBytes(parsed.ciphertext),
       )
     } catch {
       throw new Error('The passphrase is incorrect or the encrypted backup has been altered.')
@@ -272,9 +291,9 @@ type RestoreSafetySnapshot = {
   values: Record<typeof STORAGE_KEY | typeof MEASUREMENT_STORAGE_KEY | typeof ATHLETIC_STORAGE_KEY, string | null>
 }
 
-function readSafetySnapshot(): RestoreSafetySnapshot | null {
+function readLegacySafetySnapshot(): RestoreSafetySnapshot | null {
+  const raw = window.localStorage.getItem(RESTORE_SAFETY_KEY)
   try {
-    const raw = window.localStorage.getItem(RESTORE_SAFETY_KEY)
     if (raw === null) return null
     const parsed: unknown = JSON.parse(raw)
     if (!isObject(parsed) || parsed.format !== 'husshuss-restore-safety' || parsed.version !== 1
@@ -297,8 +316,13 @@ function readSafetySnapshot(): RestoreSafetySnapshot | null {
   }
 }
 
-export function getRestoreSafetyDate(): string | null {
-  return readSafetySnapshot()?.createdAt ?? null
+export async function getRestoreSafetyDate(): Promise<string | null> {
+  const point = await readRestorePoint()
+  if (point === undefined) return readLegacySafetySnapshot()?.createdAt ?? null
+  if (!isObject(point) || typeof point.createdAt !== 'string' || !Number.isFinite(Date.parse(point.createdAt))) {
+    throw new Error('The recovery point could not be read.')
+  }
+  return point.createdAt
 }
 
 function parseSafetyValue<T>(
@@ -319,21 +343,16 @@ function parseSafetyValue<T>(
   return value
 }
 
-export async function restorePreviousDataSnapshot(): Promise<void> {
-  const safetySnapshot = readSafetySnapshot()
-  if (!safetySnapshot) throw new Error('No valid pre-restore recovery snapshot is available.')
-  const [currentWorkouts, currentMeasurements, currentAthletic] = await Promise.all([
-    readAppData(),
-    readMeasurementData(),
-    readAthleticData(),
-  ])
-  const currentErrors = [currentWorkouts.error, currentMeasurements.error, currentAthletic.error].filter(Boolean)
-  if (currentErrors.length > 0) throw new Error(`Current data could not be secured before recovery: ${currentErrors.join(' ')}`)
-  const current = {
-    [STORAGE_KEY]: JSON.stringify(currentWorkouts.data),
-    [MEASUREMENT_STORAGE_KEY]: JSON.stringify(currentMeasurements.data),
-    [ATHLETIC_STORAGE_KEY]: JSON.stringify(currentAthletic.data),
+function recoveryData(point: unknown): BackupBundle['data'] {
+  if (point !== undefined) {
+    if (!isObject(point) || !isObject(point.data) || !isAppData(point.data.workouts)
+      || !isMeasurementData(point.data.measurements) || !isAthleticData(point.data.athletic)) {
+      throw new Error('The stored recovery point is invalid. Nothing was replaced.')
+    }
+    return { workouts: normalizeAppData(point.data.workouts)!, measurements: point.data.measurements, athletic: point.data.athletic }
   }
+  const safetySnapshot = readLegacySafetySnapshot()
+  if (!safetySnapshot) throw new Error('No valid pre-restore recovery snapshot is available.')
   const workouts = parseSafetyValue(
     safetySnapshot.values[STORAGE_KEY], normalizeAppData, createInitialData(), 'workout',
   )
@@ -348,58 +367,28 @@ export async function restorePreviousDataSnapshot(): Promise<void> {
     { version: 1, customAssessments: [], records: [] }, 'athletic assessment',
   )
 
-  const previousSafetyRaw = window.localStorage.getItem(RESTORE_SAFETY_KEY)
-  const currentSafety = JSON.stringify({
-    format: 'husshuss-restore-safety',
-    version: 1,
-    createdAt: new Date().toISOString(),
-    values: current,
-  })
-  window.localStorage.setItem(RESTORE_SAFETY_KEY, currentSafety)
-  try {
-    await queueLocalSnapshots([
-      { category: 'workouts', snapshot: workouts },
-      { category: 'measurements', snapshot: measurements },
-      { category: 'athletic', snapshot: athletic },
-    ])
-  } catch (error) {
-    try {
-      if (previousSafetyRaw === null) window.localStorage.removeItem(RESTORE_SAFETY_KEY)
-      else window.localStorage.setItem(RESTORE_SAFETY_KEY, previousSafetyRaw)
-    } catch {
-      throw new Error(`Recovery failed and the safety pointer could not be restored. Your database transaction was atomic; the original data remains available under ${RESTORE_SAFETY_KEY}.`)
-    }
-    throw error
-  }
-  window.dispatchEvent(new Event('husshuss:local-data-changed'))
+  return { workouts, measurements, athletic }
 }
 
-export async function restoreBackup(bundle: BackupBundle): Promise<void> {
-  if (!isBackupBundle(bundle)) throw new Error('This backup is invalid or uses an unsupported format. No data has been changed.')
-  const [currentWorkouts, currentMeasurements, currentAthletic] = await Promise.all([
-    readAppData(),
-    readMeasurementData(),
-    readAthleticData(),
-  ])
-  const currentErrors = [currentWorkouts.error, currentMeasurements.error, currentAthletic.error].filter(Boolean)
-  if (currentErrors.length > 0) throw new Error(`Current data could not be secured before restore: ${currentErrors.join(' ')}`)
-  const previous = {
-    [STORAGE_KEY]: JSON.stringify(currentWorkouts.data),
-    [MEASUREMENT_STORAGE_KEY]: JSON.stringify(currentMeasurements.data),
-    [ATHLETIC_STORAGE_KEY]: JSON.stringify(currentAthletic.data),
+async function restoreData(source: BackupBundle['data'] | typeof recoveryData, expected: LocalRevisions): Promise<void> {
+  // Initialize older local records before opening the atomic replacement transaction.
+  const current = await Promise.all([readAppData(), readMeasurementData(), readAthleticData()])
+  for (const result of current) {
+    if (result.error || !result.usable) throw new Error(`Current data could not be secured before restore: ${result.error ?? 'storage unavailable'}`)
   }
-  const recoveryPoint = JSON.stringify({
-    format: 'husshuss-restore-safety',
-    version: 1,
-    createdAt: new Date().toISOString(),
-    values: previous,
-  })
+  await restorePrimarySnapshots(source, { workouts: isAppData, measurements: isMeasurementData, athletic: isAthleticData }, expected)
+}
 
-  window.localStorage.setItem(RESTORE_SAFETY_KEY, recoveryPoint)
-  await queueLocalSnapshots([
-    { category: 'workouts', snapshot: { ...bundle.data.workouts, extrasSessions: bundle.data.workouts.extrasSessions ?? [], extrasFavourites: bundle.data.workouts.extrasFavourites ?? [], readiness: bundle.data.workouts.readiness ?? [], recoverySessions: bundle.data.workouts.recoverySessions ?? [], isoTeFleSessions: bundle.data.workouts.isoTeFleSessions ?? [], activeIsoTeFleSession: bundle.data.workouts.activeIsoTeFleSession ?? null, isoTeFleSchedule: bundle.data.workouts.isoTeFleSchedule ?? [] } },
-    { category: 'measurements', snapshot: bundle.data.measurements },
-    { category: 'athletic', snapshot: bundle.data.athletic },
-  ])
-  window.dispatchEvent(new Event('husshuss:local-data-changed'))
+export function restorePreviousDataSnapshot(expected: LocalRevisions): Promise<void> {
+  return restoreData(recoveryData, expected)
+}
+
+export async function restoreBackup(bundle: BackupBundle, expected: LocalRevisions): Promise<BackupBundle['data']> {
+  if (!isBackupBundle(bundle)) throw new Error('This backup is invalid or uses an unsupported format. No data has been changed.')
+  const restored = {
+    ...bundle.data,
+    workouts: normalizeAppData(bundle.data.workouts)!,
+  }
+  await restoreData(restored, expected)
+  return restored
 }

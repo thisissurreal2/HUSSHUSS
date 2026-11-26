@@ -1,6 +1,10 @@
 # Phase 4.2: secure GitHub connection foundation
 
+**Current connection workflow.** The redirect and callback instructions below describe the historical design. Install the App in GitHub for the private data repository only. In HUSHHUSS, open Backup & sync, pair the browser with the device pairing secret, then use **Connect this device** with the installation ID. Pairing is required for the status check, installation challenge, verification, transfers and disconnect. Confirmed disconnect clears this browser’s connection cookies and the client forgets its pairing secret. The GitHub App installation, encrypted backup and other browsers keep their existing state.
+
 > **Current implementation note:** This document records the Phase 4.2 connection-only design. Phase 4.3 supersedes its Metadata-only permission and “no contents transfer” limitations by adding encrypted backup transfer. The current App permission must be exactly Metadata read plus Contents read/write and the installation must remain restricted to `thisissurreal2/HUSSHUSS-data`. See [Phase 4.3 encrypted backup sync](./phase-4.3-encrypted-backup-sync.md) for the current data-transfer design and limits.
+
+**Current deployment instructions:** Use the [release verification checklist](./release-verification.md) for the current build command, pairing secret, permissions and active routes. The historical redirect, Metadata-only and deployment instructions below are not a current setup procedure.
 
 ## What this phase does
 
@@ -41,7 +45,7 @@ GitHub's Setup URL is a post-install/update destination, not a general callback 
 The Pages Functions are in the repository-root `functions/` directory and serve `/api/github/connect`, `/api/github/callback`, `/api/github/status`, and `/api/github/disconnect`. Deploy the Vite app and Functions together using Cloudflare Pages connected to this source repository; a static-only upload of `dist/` does not include Functions.
 
 1. Create a Cloudflare Pages project connected to the private HUSSHUSS source repository, with the production branch selected.
-2. Use `npm ci` as the build command and `dist` as the output directory. The build script type-checks both the browser app and the Pages Functions.
+2. Use `npm run build` as the build command and `dist` as the output directory, with dependencies installed from the committed lockfile using `npm ci`. The build script type-checks both the browser app and the Pages Functions.
 3. In the Pages project's **Settings → Variables and Secrets**, add the following values to the Production environment (and Preview only if you intend to use it there):
 
 | Name | Cloudflare setting | Value |
@@ -52,6 +56,7 @@ The Pages Functions are in the repository-root `functions/` directory and serve 
 | `GITHUB_APP_ID` | Secret | Numeric GitHub App ID |
 | `GITHUB_APP_PRIVATE_KEY` | Secret | Entire PEM private key, preserving its line breaks |
 | `SESSION_SIGNING_KEY` | Secret | 32 cryptographically random bytes encoded as exactly 64 hexadecimal characters |
+| `PAIRING_SECRET` | Secret | Independent high-entropy device pairing secret, at least 32 characters |
 
 Generate `SESSION_SIGNING_KEY` from a cryptographically secure random-number generator (CSPRNG), with all 32 bytes generated randomly; do not use a password, phrase, UUID, or repeated/predictable value. For example, on a trusted local machine use a reputable password manager's 32-byte random generator and request a 64-character hexadecimal output. The 64 hex characters encode 32 bytes (256 bits) of entropy. Do not save the value to a project file or commit it. Add it directly in the Cloudflare dashboard's secret input, and avoid shell arguments, terminal transcripts, chat, clipboard history, and source control. The application rejects values that are not exactly 64 hexadecimal characters.
 

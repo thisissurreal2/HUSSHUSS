@@ -2,7 +2,6 @@ import {
   authorizeSyncRequest,
   isEncryptedBackupText,
   logRemoteBackupFailure,
-  MAX_ENCRYPTED_BACKUP_BYTES,
   readRemoteBackup,
   remoteBackupInfo,
   saveRemoteBackup,
@@ -15,7 +14,10 @@ import {
   type PagesContext,
 } from '../../../_shared/github'
 
-const MAX_REQUEST_BYTES = MAX_ENCRYPTED_BACKUP_BYTES + 16_384
+import { MAX_BACKUP_FILE_BYTES, utf8SizeWithin } from '../../../../src/backupLimits'
+import { BodyTooLargeError, InvalidBodyEncodingError, readBoundedUtf8 } from '../../../_shared/boundedBody'
+
+const MAX_REQUEST_BYTES = MAX_BACKUP_FILE_BYTES + 16_384
 
 type ExpectedRemote = {
   sha: string | null
@@ -42,12 +44,13 @@ function hasExpectedVersion(expected: ExpectedRemote, remote: RemoteBackupInfo):
 async function conflictResponse(
   context: PagesContext,
   access: Parameters<typeof syncJsonResponse>[2],
-  remote: RemoteBackupInfo | null,
+  remote: RemoteBackupInfo | null | undefined,
 ): Promise<Response> {
   return syncJsonResponse({
     error: 'remote_conflict',
-    remote: remote
+    remote: remote === undefined ? null : remote
       ? {
+          exists: true,
           backupFormatVersion: 1,
           sha: remote.sha,
           size: remote.size,
@@ -65,14 +68,13 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
   const { access } = authorization
 
   try {
-    const declaredLength = Number(context.request.headers.get('Content-Length') ?? 0)
-    if (Number.isFinite(declaredLength) && declaredLength > MAX_REQUEST_BYTES) {
-      return jsonResponse({ error: 'payload_too_large' }, 413)
-    }
-
-    const body = await context.request.text()
-    if (new TextEncoder().encode(body).byteLength > MAX_REQUEST_BYTES) {
-      return jsonResponse({ error: 'payload_too_large' }, 413)
+    let body: string
+    try {
+      body = await readBoundedUtf8(context.request, MAX_REQUEST_BYTES)
+    } catch (error) {
+      if (error instanceof BodyTooLargeError) return jsonResponse({ error: 'payload_too_large' }, 413)
+      if (error instanceof InvalidBodyEncodingError) return jsonResponse({ error: 'invalid_request' }, 400)
+      throw error
     }
 
     let payload: unknown
@@ -80,6 +82,11 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
       payload = JSON.parse(body)
     } catch {
       return jsonResponse({ error: 'invalid_request' }, 400)
+    }
+    if (typeof payload === 'object' && payload !== null && 'backup' in payload
+      && typeof payload.backup === 'string'
+      && utf8SizeWithin(payload.backup, MAX_BACKUP_FILE_BYTES) > MAX_BACKUP_FILE_BYTES) {
+      return jsonResponse({ error: 'payload_too_large' }, 413)
     }
     if (typeof payload !== 'object' || payload === null || Array.isArray(payload)
       || !('backup' in payload) || !isEncryptedBackupText(payload.backup)
@@ -130,7 +137,8 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
     } catch (error) {
       if (error instanceof GitHubApiError
         && (error.diagnostic.status === 409 || error.diagnostic.status === 422)) {
-        return await conflictResponse(context, access, currentInfo)
+        // The preflight snapshot is no longer authoritative after a failed conditional PUT.
+        return await conflictResponse(context, access, undefined)
       }
       logRemoteBackupFailure('upload', error)
       return jsonResponse({ error: 'remote_backup_unavailable' }, 502)

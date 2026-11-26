@@ -1,15 +1,16 @@
-import { Fragment, useState } from 'react'
+import { Fragment, useId, useRef, useState } from 'react'
+import { parseCustomRestDuration } from './restDuration'
 import { playSound } from './sound'
 import { SoundToggle } from './soundToggle'
 import { restPresets, type ActiveWorkout, type SetEntry, type WorkoutRecord } from './workoutStorage'
 import { PreviousPerformance } from './StrengthProgress'
-import { getWorkout, type ChecklistItem, type Exercise, type Workout } from './workouts'
-import { formatKg, getExerciseMetricType, getExercisePerformances } from './strengthAnalytics'
+import type { ChecklistItem, Exercise, Workout } from './workouts'
+import { formatKg, formatRecordedSet, getExerciseMetricType, getExercisePerformances } from './strengthAnalytics'
 import {
   applySessionSubstitution,
   equipmentChoices,
   getMuscleNames,
-  getSubstitutionCandidates,
+  getSessionSubstitutionCandidates,
   getSubstitutionDefinition,
   type Equipment,
   type SubstitutionReason,
@@ -53,13 +54,13 @@ function Icon({
 
 function updateSet(
   workout: ActiveWorkout,
-  exerciseId: string,
+  slotIndex: number,
   setId: string,
   change: (set: SetEntry) => SetEntry,
 ): ActiveWorkout {
   return {
     ...workout,
-    exercises: workout.exercises.map((exercise) => exercise.exerciseId !== exerciseId
+    exercises: workout.exercises.map((exercise, index) => index !== slotIndex
       ? exercise
       : {
           ...exercise,
@@ -70,12 +71,12 @@ function updateSet(
 
 function updateSideQuantity(
   workout: ActiveWorkout,
-  exerciseId: string,
+  slotIndex: number,
   setId: string,
   side: 'leftReps' | 'rightReps',
   value: string,
 ): ActiveWorkout {
-  return updateSet(workout, exerciseId, setId, (current) => {
+  return updateSet(workout, slotIndex, setId, (current) => {
     const next = { ...current, [side]: value }
     const left = side === 'leftReps' ? value : current.leftReps ?? ''
     const right = side === 'rightReps' ? value : current.rightReps ?? ''
@@ -167,21 +168,24 @@ function SubstitutionPicker({
   onSavePreferred: (sourceId: string, candidateId: string) => void
   onRemovePreferred: (sourceId: string) => void
 }) {
+  const trigger = useRef<HTMLButtonElement>(null)
   const [open, setOpen] = useState(false)
   const [reason, setReason] = useState<SubstitutionReason>('equipment-unavailable')
   const state = activeWorkout.exercises[index]
   const sourceId = state.substitution?.originalExerciseId ?? exercise.id
   const sourceProfile = getSubstitutionDefinition(sourceId)
   const [unavailable, setUnavailable] = useState<Equipment[]>(() => sourceProfile?.equipment ?? [])
-  const candidates = getSubstitutionCandidates(sourceId, reason, unavailable, preferredSubstitutions[sourceId])
-    .filter((candidate) => candidate.id !== exercise.id)
+  const candidates = getSessionSubstitutionCandidates(activeWorkout, index, reason, unavailable, preferredSubstitutions[sourceId])
   const currentProfile = getSubstitutionDefinition(sourceId)
 
   function select(candidateId: string) {
     const hasEnteredWork = state.completed || state.sets.some((set) => set.completed || set.weightKg !== '' || set.reps !== '' || Boolean(set.leftReps) || Boolean(set.rightReps))
     if (hasEnteredWork && !window.confirm('Changing this exercise clears its current unsaved set entries. Continue?')) return
-    onChange((current) => applySessionSubstitution(current, index, candidateId, reason, history))
+    onChange((current) => current.id === activeWorkout.id && current.exercises[index]?.exerciseId === state.exerciseId
+      ? applySessionSubstitution(current, index, candidateId, reason, history, unavailable)
+      : current)
     setOpen(false)
+    trigger.current?.focus()
   }
 
   return <div className="substitution-control">
@@ -254,6 +258,7 @@ export function WorkoutSession({
 } & RestTimerProps) {
   const completedExercises = activeWorkout.exercises.filter((exercise) => exercise.completed).length
   const allExercisesComplete = completedExercises === workout.exercises.length
+  const currentExerciseIndex = activeWorkout.exercises.findIndex((item) => !item.completed)
   const fieldWorkout = workout.id === 'pull' || workout.id === 'core'
 
   return (
@@ -262,7 +267,6 @@ export function WorkoutSession({
         <div>
           <div className="eyebrow">WORKOUT IN PROGRESS</div>
           <h2>{workout.name} day</h2>
-          <p>Move at your pace. Your work is saved on this device.</p>
         </div>
         <button className="quiet-button" onClick={onCancel}>Cancel workout</button>
       </header>
@@ -270,7 +274,7 @@ export function WorkoutSession({
       <div className="session-progress">
         <div className="session-progress-copy">
           <span>{completedExercises} of {workout.exercises.length} exercises complete</span>
-          <span>{workout.exercises.length - completedExercises} remaining</span>
+          <span>{allExercisesComplete ? 'Ready to finish' : 'In progress'}</span>
         </div>
         <div className="session-progress-track">
           <span style={{ width: `${(completedExercises / workout.exercises.length) * 100}%` }} />
@@ -282,7 +286,7 @@ export function WorkoutSession({
         label="PREPARE"
         items={workout.warmup}
         completedIds={activeWorkout.warmupCompletedIds}
-        initiallyExpanded
+        initiallyExpanded={false}
         onToggle={(itemId) => onChange((current) => ({
           ...current,
           warmupCompletedIds: current.warmupCompletedIds.includes(itemId)
@@ -296,7 +300,20 @@ export function WorkoutSession({
           <div className="eyebrow">WORKING SETS</div>
           <h3 id="main-workout-heading">Main workout</h3>
         </div>
-        <RestTimer {...timerProps} />
+        <RestTimer {...timerProps} compact />
+        <details className="gym-disclosure exercise-jump">
+          <summary>Jump to exercise</summary>
+          <ol>
+            {workout.exercises.map((exercise, index) => (
+              <li key={index}>
+                <a href={`#gym-exercise-${index}`} aria-current={index === currentExerciseIndex ? 'step' : undefined}>
+                  <span>{exercise.name}</span>
+                  <small>{activeWorkout.exercises[index].completed ? 'Done' : index === currentExerciseIndex ? 'Current' : 'Remaining'}</small>
+                </a>
+              </li>
+            ))}
+          </ol>
+        </details>
 
         <div className="session-exercises">
         {workout.exercises.map((exercise, index) => {
@@ -315,11 +332,9 @@ export function WorkoutSession({
           const quantityLabel = metricType === 'timed' || metricType === 'per-side-time' ? 'seconds' : metricType === 'distance' ? `distance in ${distanceUnit}` : 'repetitions'
           const sideLabel = /per\s+arm/i.test(exercise.targetReps) ? 'ARM' : /per\s+leg/i.test(exercise.targetReps) ? 'LEG' : 'SIDE'
           const quantityHeading = metricType === 'timed' ? 'SEC' : metricType === 'per-side-time' ? `SEC / ${sideLabel}` : metricType === 'distance' ? distanceHeading : metricType === 'per-side' ? `REPS / ${sideLabel}` : 'REPS'
-          const sourceExerciseId = state.substitution?.originalExerciseId ?? exercise.id
           const previousPerformance = fieldWorkout
-            ? getExercisePerformances(history, sourceExerciseId).filter((performance) => performance.sets.length > 0).at(-1)
+            ? getExercisePerformances(history, exercise.id).filter((performance) => performance.sets.length > 0).at(-1)
             : undefined
-          const currentExerciseIndex = activeWorkout.exercises.findIndex((item) => !item.completed)
           const currentSetIndex = index === currentExerciseIndex ? state.sets.findIndex((set) => !set.completed) : -1
           const previousSetLabel = (setIndex: number) => {
             const previousSet = previousPerformance?.sets[setIndex]
@@ -331,10 +346,12 @@ export function WorkoutSession({
             return previousSet.weightKg === null ? `${previousSet.reps} reps` : `${formatKg(previousSet.weightKg)} × ${previousSet.reps}`
           }
           return (
-            <Fragment key={exercise.id}>
+            <Fragment key={`${activeWorkout.id}:${index}`}>
             {programmeSection && <div className="programme-section-divider"><span>{programmeSection}</span><i /></div>}
             <article
-              className={`session-exercise ${state.completed ? 'exercise-complete' : ''} ${index === activeWorkout.exercises.findIndex((item) => !item.completed) ? 'exercise-current' : ''}`}
+              id={`gym-exercise-${index}`}
+              tabIndex={-1}
+              className={`session-exercise ${state.completed ? 'exercise-complete' : ''} ${index === currentExerciseIndex ? 'exercise-current' : ''}`}
             >
               <div className="session-exercise-heading">
                 <span className="exercise-number">{String(index + 1).padStart(2, '0')}</span>
@@ -343,39 +360,36 @@ export function WorkoutSession({
                   <span>{exercise.focus}{exercise.isLowerBody ? ' · LOWER BODY' : ''}</span>
                 </div>
                 <span className={`exercise-state ${state.completed ? 'done' : ''}`}>
-                  {state.completed ? 'DONE' : 'REMAINING'}
+                  {state.completed ? 'DONE' : index === currentExerciseIndex ? 'CURRENT' : 'REMAINING'}
                 </span>
               </div>
-              <p className="exercise-instructions">{exercise.instructions}</p>
               <div className="exercise-target">
                 Target · {exercise.targetSets} sets × {/\b(seconds?|secs?|sec|s|meters?|metres?|m|km|per side|per leg|per arm)\b/i.test(exercise.targetReps)
                   ? exercise.targetReps
                   : `${exercise.targetReps} reps`}
               </div>
-              <PreviousPerformance
-                history={history}
-                exercise={(() => {
-                  const sourceExerciseId = state.substitution?.originalExerciseId ?? exercise.id
-                  const normalPrescription = workout.exercises.find((item) => item.id === sourceExerciseId)
-                    ?? getWorkout(workout.id).exercises.find((item) => item.id === sourceExerciseId)
-                    ?? exercise
-                  return { exerciseId: normalPrescription.id, name: normalPrescription.name, targetSets: normalPrescription.targetSets, targetReps: normalPrescription.targetReps }
-                })()}
-                activeExercise={state}
-                readinessAdjusted={activeWorkout.readinessAdjusted ?? false}
-              />
+              <details className="gym-disclosure exercise-reference">
+                <summary>Instructions and progression</summary>
+                <p className="exercise-instructions">{exercise.instructions}</p>
+                <PreviousPerformance
+                  history={history}
+                  exercise={{ exerciseId: exercise.id, name: exercise.name, targetSets: exercise.targetSets, targetReps: exercise.targetReps }}
+                  activeExercise={state}
+                  readinessAdjusted={activeWorkout.readinessAdjusted ?? false}
+                />
+              </details>
 
               <div className="set-table">
                 <div className={`set-row set-labels ${isSideSpecific ? 'set-row-sides' : ''} ${fieldWorkout ? 'field-set-row' : ''}`} aria-hidden="true">
-                  <span>SET</span>{fieldWorkout && <span>PREVIOUS</span>}<span>{metricType === 'assisted' ? 'ASSIST KG' : 'KG'}</span>{isSideSpecific ? <><span>L · {quantityHeading.split('/')[0]}</span><span>R · {quantityHeading.split('/')[0]}</span></> : <span>{quantityHeading}</span>}<span>DONE</span><span />
+                  <span>SET</span>{fieldWorkout && <span title="Previous performance">LAST</span>}<span>{metricType === 'assisted' ? 'ASSIST KG' : 'KG'}</span>{isSideSpecific ? <><span>L · {quantityHeading.split('/')[0]}</span><span>R · {quantityHeading.split('/')[0]}</span></> : <span>{quantityHeading}</span>}<span>DONE</span><span />
                 </div>
                 {state.sets.map((set, setIndex) => (
                   <div className={`set-row ${isSideSpecific ? 'set-row-sides' : ''} ${fieldWorkout ? 'field-set-row' : ''} ${setIndex === currentSetIndex ? 'field-set-current' : ''} ${set.completed ? 'field-set-completed' : ''}`} key={set.id}>
                     <span className="set-index">{String(setIndex + 1).padStart(2, '0')}</span>
                     {fieldWorkout && <span className="field-previous-value">{previousSetLabel(setIndex)}</span>}
-                    <label className="visually-hidden" htmlFor={`${set.id}-weight`}>{exercise.name} set {setIndex + 1} {metricType === 'assisted' ? 'assistance' : 'load'} in kilograms</label>
+                    <label className="visually-hidden" htmlFor={`${index}-${set.id}-weight`}>{exercise.name} set {setIndex + 1} {metricType === 'assisted' ? 'assistance' : 'load'} in kilograms</label>
                     <input
-                      id={`${set.id}-weight`}
+                      id={`${index}-${set.id}-weight`}
                       className="set-input"
                       type="text"
                       inputMode="decimal"
@@ -387,21 +401,21 @@ export function WorkoutSession({
                         const value = raw === '.' ? '0.' : raw
                         if (/^\d*\.?\d{0,2}$/.test(value)
                           && (value === '' || (Number.isFinite(Number(value)) && Number(value) <= 1000))) {
-                          onChange((current) => updateSet(current, exercise.id, set.id, (item) => ({ ...item, weightKg: value })))
+                          onChange((current) => updateSet(current, index, set.id, (item) => ({ ...item, weightKg: value })))
                         }
                       }}
                     />
                     {isSideSpecific ? (['leftReps', 'rightReps'] as const).map((side) => <span className="side-quantity-field" key={side}>
-                      <label className="visually-hidden" htmlFor={`${set.id}-${side}`}>{exercise.name} set {setIndex + 1} {side === 'leftReps' ? 'left' : 'right'} {quantityLabel}</label>
-                      <input id={`${set.id}-${side}`} className="set-input" type="text" inputMode="numeric" autoComplete="off" placeholder="—" value={set[side] ?? ''} onChange={(event) => {
+                      <label className="visually-hidden" htmlFor={`${index}-${set.id}-${side}`}>{exercise.name} set {setIndex + 1} {side === 'leftReps' ? 'left' : 'right'} {quantityLabel}</label>
+                      <input id={`${index}-${set.id}-${side}`} className="set-input" type="text" inputMode="numeric" autoComplete="off" placeholder="—" value={set[side] ?? ''} onChange={(event) => {
                         const value = event.currentTarget.value
-                        if (value === '' || (/^\d+$/.test(value) && Number(value) > 0 && Number(value) <= 500)) onChange((current) => updateSideQuantity(current, exercise.id, set.id, side, value))
+                        if (value === '' || (/^\d+$/.test(value) && Number(value) > 0 && Number(value) <= 500)) onChange((current) => updateSideQuantity(current, index, set.id, side, value))
                       }} />
                     </span>) : <>
-                      <label className="visually-hidden" htmlFor={`${set.id}-reps`}>{exercise.name} set {setIndex + 1} {quantityLabel}</label>
-                      <input id={`${set.id}-reps`} className="set-input" type="text" inputMode="numeric" autoComplete="off" placeholder="—" value={set.reps} onChange={(event) => {
+                      <label className="visually-hidden" htmlFor={`${index}-${set.id}-reps`}>{exercise.name} set {setIndex + 1} {quantityLabel}</label>
+                      <input id={`${index}-${set.id}-reps`} className="set-input" type="text" inputMode="numeric" autoComplete="off" placeholder="—" value={set.reps} onChange={(event) => {
                         const value = event.currentTarget.value
-                        if (value === '' || (/^\d+$/.test(value) && Number(value) > 0 && Number(value) <= 500)) onChange((current) => updateSet(current, exercise.id, set.id, (item) => ({ ...item, reps: value })))
+                        if (value === '' || (/^\d+$/.test(value) && Number(value) > 0 && Number(value) <= 500)) onChange((current) => updateSet(current, index, set.id, (item) => ({ ...item, reps: value })))
                       }} />
                     </>}
                     <button
@@ -410,7 +424,7 @@ export function WorkoutSession({
                         if (!set.completed) void playSound('set')
                         onChange((current) => updateSet(
                           current,
-                          exercise.id,
+                          index,
                           set.id,
                           (item) => ({ ...item, completed: !item.completed }),
                         ))
@@ -425,7 +439,7 @@ export function WorkoutSession({
                       className="set-remove-button"
                       onClick={() => onChange((current) => ({
                         ...current,
-                        exercises: current.exercises.map((item) => item.exerciseId !== exercise.id || item.sets.length <= 1
+                        exercises: current.exercises.map((item, slotIndex) => slotIndex !== index || item.sets.length <= 1
                           ? item
                           : { ...item, sets: item.sets.filter((entry) => entry.id !== set.id) }),
                       }))}
@@ -438,11 +452,12 @@ export function WorkoutSession({
                 ))}
               </div>
               <div className="exercise-actions">
+                <a className="gym-rest-link" href="#gym-rest-timer">Rest timer</a>
                 <button
                   className="add-set-button"
                   onClick={() => onChange((current) => ({
                     ...current,
-                    exercises: current.exercises.map((item) => item.exerciseId !== exercise.id || item.sets.length >= 20
+                    exercises: current.exercises.map((item, slotIndex) => slotIndex !== index || item.sets.length >= 20
                       ? item
                       : { ...item, sets: [...item.sets, { id: createSetId(), weightKg: '', reps: '', completed: false }] }),
                   }))}
@@ -454,7 +469,7 @@ export function WorkoutSession({
                   className={`exercise-done-button ${state.completed ? 'selected' : ''}`}
                   onClick={() => onChange((current) => ({
                     ...current,
-                    exercises: current.exercises.map((item) => item.exerciseId === exercise.id
+                    exercises: current.exercises.map((item, slotIndex) => slotIndex === index
                       ? { ...item, completed: !item.completed }
                       : item),
                   }))}
@@ -465,6 +480,7 @@ export function WorkoutSession({
                 </button>
               </div>
               <SubstitutionPicker
+                key={exercise.id}
                 index={index}
                 exercise={exercise}
                 activeWorkout={activeWorkout}
@@ -498,7 +514,7 @@ export function WorkoutSession({
       <footer className="finish-workout-footer">
         <p>{allExercisesComplete
           ? 'Your session is ready to finish. Stretching is optional.'
-          : 'Mark each exercise complete when you are ready. Stretching is optional; you can also cancel and resume later.'}</p>
+          : 'Mark each exercise complete when you are ready. Stretching is optional. You can leave this screen and resume later. Cancelling discards this workout.'}</p>
         <button className="button-primary" onClick={onFinish} disabled={!allExercisesComplete}>
           Finish workout <Icon name="arrow" size={16} />
         </button>
@@ -537,6 +553,7 @@ export type RestTimerProps = {
 }
 
 export function RestTimer({
+  compact = false,
   durationSeconds,
   remainingSeconds,
   running,
@@ -558,29 +575,23 @@ export function RestTimer({
   onToggleCountdownWarnings,
   onToggleVibration,
   onEnableNotifications,
-}: RestTimerProps) {
+}: RestTimerProps & { compact?: boolean }) {
   const [customMinutes, setCustomMinutes] = useState('1')
   const [customSeconds, setCustomSeconds] = useState('30')
+  const [customError, setCustomError] = useState(false)
+  const customErrorId = useId()
   const minutes = Math.floor(remainingSeconds / 60)
   const seconds = remainingSeconds % 60
+  const alertHelp = 'Background alerts require permission and an internet connection when the timer is scheduled.'
 
-  return (
-    <section className="rest-timer panel" aria-label="Rest timer">
-      <div className="timer-topline">
-        <div>
-          <div className="eyebrow">BETWEEN SETS</div>
-          <h3><Icon name="clock" size={17} /> Rest timer</h3>
-        </div>
-        <div className="timer-display" role="timer" aria-label={`${minutes} minutes ${seconds} seconds remaining`}>
-          {String(minutes).padStart(2, '0')}:{String(seconds).padStart(2, '0')}
-        </div>
-      </div>
+  const presets = (
+    <>
       <div className="timer-presets" aria-label="Rest duration presets">
         {restPresets.map((duration) => (
           <button
             className={durationSeconds === duration ? 'selected' : ''}
             key={duration}
-            onClick={() => onSelectDuration(duration)}
+            onClick={() => { setCustomError(false); onSelectDuration(duration) }}
             aria-pressed={durationSeconds === duration}
           >
             {duration >= 120 ? `${duration / 60} min` : `${duration} sec`}
@@ -595,19 +606,54 @@ export function RestTimer({
       </div>
       <form className="timer-custom-form" onSubmit={(event) => {
         event.preventDefault()
-        const total = Number(customMinutes || 0) * 60 + Number(customSeconds || 0)
-        if (Number.isInteger(total) && total >= 15 && total <= 600) onSelectDuration(total)
+        const total = parseCustomRestDuration(customMinutes, customSeconds)
+        setCustomError(total === null)
+        if (total !== null) onSelectDuration(total)
       }}>
         <label>
           <span>MIN</span>
-          <input aria-label="Custom rest minutes" inputMode="numeric" type="number" min="0" max="10" value={customMinutes} onChange={(event) => setCustomMinutes(event.currentTarget.value)} />
+          <input aria-label="Custom rest minutes" aria-invalid={customError || undefined} aria-describedby={customError ? customErrorId : undefined} inputMode="numeric" type="number" min="0" max="10" value={customMinutes} onChange={(event) => { setCustomMinutes(event.currentTarget.value); setCustomError(false) }} />
         </label>
         <label>
           <span>SEC</span>
-          <input aria-label="Custom rest seconds" inputMode="numeric" type="number" min="0" max="59" value={customSeconds} onChange={(event) => setCustomSeconds(event.currentTarget.value)} />
+          <input aria-label="Custom rest seconds" aria-invalid={customError || undefined} aria-describedby={customError ? customErrorId : undefined} inputMode="numeric" type="number" min="0" max="59" value={customSeconds} onChange={(event) => { setCustomSeconds(event.currentTarget.value); setCustomError(false) }} />
         </label>
         <button type="submit">Set custom</button>
       </form>
+      {customError && <p className="timer-note" id={customErrorId} role="alert">Enter a total rest duration from 15 seconds to 10 minutes.</p>}
+    </>
+  )
+  const options = (
+    <>
+      <span className="timer-setting-group">SOUND & BACKGROUND ALERTS</span>
+      <SoundToggle />
+      {notificationAvailable && (!pushConfigured || notificationPermission !== 'granted') && (
+        <button className="timer-notification-button" onClick={onEnableNotifications}>
+          Enable background alerts
+        </button>
+      )}
+    </>
+  )
+  const preferences = (
+    <div className="timer-settings" aria-label="Rest timer settings"><span className="timer-setting-group">COUNTDOWN PREFERENCES</span>
+      <label><input type="checkbox" checked={autoStartOnSet} onChange={(event) => onToggleAutoStart(event.currentTarget.checked)} /> Auto-start after completed set</label>
+      <label><input type="checkbox" checked={countdownWarnings} onChange={(event) => onToggleCountdownWarnings(event.currentTarget.checked)} /> 10 / 5 / 3 second warnings</label>
+      <label><input type="checkbox" checked={vibrationEnabled} onChange={(event) => onToggleVibration(event.currentTarget.checked)} /> Vibration alerts</label>
+    </div>
+  )
+
+  return (
+    <section className={`rest-timer panel ${compact ? 'gym-timer' : ''}`} id={compact ? 'gym-rest-timer' : undefined} tabIndex={compact ? -1 : undefined} aria-label="Rest timer">
+      <div className="timer-topline">
+        <div>
+          <div className="eyebrow">BETWEEN SETS</div>
+          <h3><Icon name="clock" size={17} /> Rest timer</h3>
+        </div>
+        <div className="timer-display" role="timer" aria-label={`${minutes} minutes ${seconds} seconds remaining`}>
+          {String(minutes).padStart(2, '0')}:{String(seconds).padStart(2, '0')}
+        </div>
+      </div>
+      {!compact && presets}
       <div className="timer-controls">
         {running ? (
           <button className="timer-main-button" onClick={onPause}><Icon name="pause" size={15} /> Pause</button>
@@ -618,22 +664,21 @@ export function RestTimer({
         )}
         <button className="timer-reset-button" onClick={onReset}><Icon name="reset" size={15} /> Reset</button>
         <button className="timer-reset-button" onClick={onSkip} disabled={remainingSeconds === 0 && !running}>Skip rest</button>
-        <SoundToggle />
-        {notificationAvailable && (!pushConfigured || notificationPermission !== 'granted') && (
-          <button className="timer-notification-button" onClick={onEnableNotifications}>
-            Enable background alerts
-          </button>
-        )}
+        {!compact && options}
       </div>
-      <div className="timer-settings" aria-label="Rest timer settings">
-        <label><input type="checkbox" checked={autoStartOnSet} onChange={(event) => onToggleAutoStart(event.currentTarget.checked)} /> Auto-start after completed set</label>
-        <label><input type="checkbox" checked={countdownWarnings} onChange={(event) => onToggleCountdownWarnings(event.currentTarget.checked)} /> 10 / 5 / 3 second warnings</label>
-        <label><input type="checkbox" checked={vibrationEnabled} onChange={(event) => onToggleVibration(event.currentTarget.checked)} /> Vibration alerts</label>
-      </div>
+      {compact ? (
+        <details className="gym-disclosure timer-advanced">
+          <summary>Timer preferences & alerts</summary>
+          {presets}
+          <div className="timer-controls timer-options">{options}</div>
+          {preferences}
+          <p className="timer-note">{alertHelp}</p>
+        </details>
+      ) : preferences}
       <p className="timer-note" aria-live="polite">
         {notice ?? (remainingSeconds === 0
           ? 'Rest complete. Take the next set when you’re ready.'
-          : 'Background alerts require permission and an internet connection when the timer is scheduled.')}
+          : compact ? '' : alertHelp)}
       </p>
     </section>
   )
@@ -666,13 +711,13 @@ export function HistoryPage({
         </section>
       ) : (
         <div className="history-list">
-          {history.map((record) => {
+          {[...history].sort((a, b) => b.completedAt - a.completedAt).map((record) => {
             const isOpen = selectedRecord === record.id
             return (
               <article className="history-card panel" key={record.id}>
                 <div className="history-card-top">
                   <div className="history-date">
-                    <span className="eyebrow">{new Intl.DateTimeFormat('en', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' }).format(record.completedAt)}</span>
+                    <time className="eyebrow" dateTime={new Date(record.completedAt).toISOString()}>{new Intl.DateTimeFormat('en', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' }).format(record.completedAt)}</time>
                     <h2>{record.workoutName} day</h2>
                     <p><Icon name="clock" size={14} /> {formatDuration(record.durationSeconds)} · {record.exercises.length} exercises</p>
                     {record.readinessAdjusted && <span className="readiness-adjusted-history">READINESS SCALED SESSION · ACTUAL COMPLETED SETS SHOWN BELOW</span>}
@@ -684,6 +729,7 @@ export function HistoryPage({
                     className="text-link"
                     onClick={() => setSelectedRecord(isOpen ? null : record.id)}
                     aria-expanded={isOpen}
+                    aria-controls={isOpen ? `history-${record.id}` : undefined}
                   >
                     {isOpen ? 'Hide details' : 'View details'} <Icon name="arrow" size={15} />
                   </button>
@@ -700,20 +746,23 @@ export function HistoryPage({
                   </button>
                 </div>
                 {isOpen && (
-                  <div className="history-details">
-                    {record.exercises.map((exercise) => (
-                      <section className="history-exercise" key={exercise.exerciseId}>
+                  <div className="history-details" id={`history-${record.id}`}>
+                    {record.exercises.map((exercise, slotIndex) => (
+                      <section className="history-exercise" key={`${record.id}:${slotIndex}`}>
                         <div className="history-exercise-heading">
                           <div><h3>{exercise.name}</h3>{exercise.originalExerciseId && <span className="history-substitution-label">SUB FOR {getSubstitutionDefinition(exercise.originalExerciseId)?.name ?? exercise.originalExerciseId} · {exercise.substitutionReason?.replaceAll('-', ' ')}</span>}</div>
                           <span>{exercise.completed ? 'DONE' : 'NOT MARKED DONE'}</span>
                         </div>
-                        <p>{exercise.instructions}</p>
+                        <details className="gym-disclosure history-instructions">
+                          <summary>Exercise instructions</summary>
+                          <p>{exercise.instructions}</p>
+                        </details>
                         <div className="history-set-list">
                           {exercise.sets.map((set, index) => (
                             <div className="history-set-row" key={set.id}>
                               <span>Set {index + 1}</span>
-                              <strong>{set.weightKg === null ? '—' : `${set.weightKg} kg`} · {set.reps === null ? '—' : `${set.reps} reps`}</strong>
-                              <span className={set.completed ? 'set-history-done' : ''}>{set.completed ? 'Complete' : 'Skipped'}</span>
+                              <strong>{formatRecordedSet(set, exercise)}</strong>
+                              <span className={set.completed ? 'set-history-done' : ''}>{set.completed ? 'Marked done' : 'Not marked done'}</span>
                             </div>
                           ))}
                         </div>

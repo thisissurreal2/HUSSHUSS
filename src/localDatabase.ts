@@ -1,4 +1,12 @@
 export type LocalDataCategory = 'workouts' | 'measurements' | 'athletic'
+export type LocalRevisions = Record<LocalDataCategory, number>
+export type SnapshotRead<T> = { data: T; revision: number; error: string | null; usable: boolean }
+
+export class SnapshotConflict extends Error {
+  constructor() {
+    super('Newer local data exists. This change was not saved. Reload to use the current records.')
+  }
+}
 
 export type PendingLocalChange = {
   category: LocalDataCategory
@@ -17,6 +25,7 @@ export type RemoteSyncState = {
 
 type SnapshotRecord = {
   category: LocalDataCategory
+  revision?: number
   updatedAt: number
   snapshot: unknown
 }
@@ -29,7 +38,8 @@ type MigrationRecord = {
 }
 
 const DATABASE_NAME = 'husshuss-local'
-const DATABASE_VERSION = 3
+// Fence off v3 clients, whose writes do not check revisions. No store or data migration.
+const DATABASE_VERSION = 4
 const RECORDS_STORE = 'records'
 const QUEUE_STORE = 'syncQueue'
 const MIGRATIONS_STORE = 'migrations'
@@ -37,6 +47,20 @@ const RECOVERY_STORE = 'recovery'
 const SYNC_METADATA_STORE = 'syncMetadata'
 
 let writeChain: Promise<void> = Promise.resolve()
+
+function revisionOf(record: SnapshotRecord): number {
+  return record.revision === undefined ? 0 : record.revision
+}
+
+function nextRevision(record: SnapshotRecord | undefined, expected: number): number {
+  if (!record || !Number.isSafeInteger(expected) || expected < 0 ||
+      expected >= Number.MAX_SAFE_INTEGER || revisionOf(record) !== expected) throw new SnapshotConflict()
+  return expected + 1
+}
+
+function notifyConflict(error: unknown) {
+  if (error instanceof SnapshotConflict) window.dispatchEvent(new Event('husshuss:snapshot-conflict'))
+}
 
 function serialize<T>(operation: () => Promise<T>): Promise<T> {
   const result = writeChain.then(operation)
@@ -145,14 +169,15 @@ export async function readPrimarySnapshot<T>(
   isValid: (value: unknown) => value is T,
   normalizeLegacy: (value: unknown) => T | null,
   emptyValue: T,
-): Promise<{ data: T; error: string | null; usable: boolean }> {
+  upgradeSnapshot?: (value: T) => T,
+): Promise<SnapshotRead<T>> {
   const legacy = readLegacyValue(storageKey, normalizeLegacy)
   try {
     const result = await serialize(async () => {
       const database = await openDatabase()
-      let transactionResult: { data: T; error: string | null; usable: boolean }
+      let transactionResult: SnapshotRead<T>
       try {
-        transactionResult = await new Promise<{ data: T; error: string | null; usable: boolean }>((resolve, reject) => {
+        transactionResult = await new Promise<SnapshotRead<T>>((resolve, reject) => {
           const transaction = database.transaction(
             [RECORDS_STORE, QUEUE_STORE, MIGRATIONS_STORE, RECOVERY_STORE],
             'readwrite',
@@ -168,6 +193,7 @@ export async function readPrimarySnapshot<T>(
           let record: unknown
           let migration: unknown
           let selected: T = emptyValue
+          let revision = -1
           let selectedError: string | null = legacy.error
           let selectedUsable = false
           let shouldDispatch = false
@@ -183,9 +209,21 @@ export async function readPrimarySnapshot<T>(
               && typeof migration === 'object'
               && (migration as MigrationRecord).id === `migration:${category}`
             const migrationStatus = migration as MigrationRecord | undefined
+            revision = existing ? revisionOf(existing) : 0
+            if (!Number.isSafeInteger(revision) || revision < 0 || revision >= Number.MAX_SAFE_INTEGER) {
+              selectedError = 'The local record revision could not be verified. Saving is paused.'
+              return
+            }
 
             if (migrationComplete && existingValid) {
-              selected = existing.snapshot as T
+              const previous = existing.snapshot as T
+              selected = upgradeSnapshot?.(previous) ?? previous
+              if (selected !== previous) {
+                const now = Date.now()
+                records.put({ category, revision: ++revision, updatedAt: now, snapshot: selected } satisfies SnapshotRecord)
+                queue.put({ category, queuedAt: now, snapshot: selected } satisfies PendingLocalChange)
+                shouldDispatch = true
+              }
               selectedError = null
               selectedUsable = true
               return
@@ -201,7 +239,7 @@ export async function readPrimarySnapshot<T>(
               }
               selected = legacy.snapshot
               const now = Date.now()
-              records.put({ category, updatedAt: now, snapshot: selected } satisfies SnapshotRecord)
+              records.put({ category, revision: ++revision, updatedAt: now, snapshot: selected } satisfies SnapshotRecord)
               queue.put({ category, queuedAt: now, snapshot: selected } satisfies PendingLocalChange)
               migrations.put({
                 id: `migration:${category}`,
@@ -233,7 +271,14 @@ export async function readPrimarySnapshot<T>(
             }
 
             if (existingValid) {
-              selected = existing.snapshot as T
+              const previous = existing.snapshot as T
+              selected = upgradeSnapshot?.(previous) ?? previous
+              if (selected !== previous) {
+                const now = Date.now()
+                records.put({ category, revision: ++revision, updatedAt: now, snapshot: selected } satisfies SnapshotRecord)
+                queue.put({ category, queuedAt: now, snapshot: selected } satisfies PendingLocalChange)
+                shouldDispatch = true
+              }
               selectedUsable = true
               if (!migrationComplete) {
                 const now = Date.now()
@@ -253,7 +298,7 @@ export async function readPrimarySnapshot<T>(
               const now = Date.now()
               selected = emptyValue
               selectedUsable = true
-              records.put({ category, updatedAt: now, snapshot: selected } satisfies SnapshotRecord)
+              records.put({ category, revision: ++revision, updatedAt: now, snapshot: selected } satisfies SnapshotRecord)
               migrations.put({
                 id: `migration:${category}`,
                 status: 'empty',
@@ -281,7 +326,7 @@ export async function readPrimarySnapshot<T>(
           }
           transaction.oncomplete = () => {
             if (shouldDispatch) dispatchDatabaseUpdate([category])
-            resolve({ data: selected, error: selectedError, usable: selectedUsable })
+            resolve({ data: selected, revision: selectedUsable ? revision : -1, error: selectedError, usable: selectedUsable })
           }
           transaction.onerror = () => reject(transaction.error ?? new Error('Could not read the local database.'))
           transaction.onabort = () => reject(transaction.error ?? new Error('Local database initialization was interrupted.'))
@@ -291,10 +336,12 @@ export async function readPrimarySnapshot<T>(
       }
       if (transactionResult.error === null) {
         try {
-          await verifyPrimarySnapshot(category, transactionResult.data, isValid)
+          const verified = await verifyPrimarySnapshot(category, transactionResult, isValid)
+          return { ...transactionResult, ...verified }
         } catch (error) {
           return {
             data: transactionResult.data,
+            revision: -1,
             error: error instanceof Error ? error.message : 'Local data could not be verified after reading.',
             usable: false,
           }
@@ -306,6 +353,7 @@ export async function readPrimarySnapshot<T>(
   } catch (error) {
     return {
       data: emptyValue,
+      revision: -1,
       error: error instanceof Error ? error.message : 'Local IndexedDB could not be opened or read.',
       usable: false,
     }
@@ -349,12 +397,12 @@ export async function readConsistentPrimarySnapshots(
 
 async function verifyPrimarySnapshot<T>(
   category: LocalDataCategory,
-  expected: T,
+  expected: SnapshotRead<T>,
   isValid: (value: unknown) => value is T,
-): Promise<void> {
+): Promise<{ data: T; revision: number }> {
   const database = await openDatabase()
   try {
-    await new Promise<void>((resolve, reject) => {
+    return await new Promise<{ data: T; revision: number }>((resolve, reject) => {
       const transaction = database.transaction([RECORDS_STORE, MIGRATIONS_STORE], 'readonly')
       const recordRequest = transaction.objectStore(RECORDS_STORE).get(category)
       const migrationRequest = transaction.objectStore(MIGRATIONS_STORE).get(`migration:${category}`)
@@ -366,12 +414,13 @@ async function verifyPrimarySnapshot<T>(
         const stored = record as SnapshotRecord | undefined
         const status = migration as MigrationRecord | undefined
         if (!stored || stored.category !== category || !isValid(stored.snapshot)
-          || JSON.stringify(stored.snapshot) !== JSON.stringify(expected)
+          || !Number.isSafeInteger(revisionOf(stored)) || revisionOf(stored) < expected.revision
+          || (revisionOf(stored) === expected.revision && JSON.stringify(stored.snapshot) !== JSON.stringify(expected.data))
           || !status || status.id !== `migration:${category}`) {
           reject(new Error('Local database readback verification failed. The original LocalStorage records remain available.'))
           return
         }
-        resolve()
+        resolve({ data: stored.snapshot, revision: revisionOf(stored) })
       }
       transaction.onerror = () => reject(transaction.error ?? new Error('Local database readback verification failed.'))
       transaction.onabort = () => reject(transaction.error ?? new Error('Local database verification was interrupted.'))
@@ -382,9 +431,12 @@ async function verifyPrimarySnapshot<T>(
 }
 
 async function writeSnapshots(
-  snapshots: { category: LocalDataCategory; snapshot: unknown }[],
+  snapshots: { category: LocalDataCategory; snapshot: unknown; expected: number }[],
   validators?: Partial<Record<LocalDataCategory, (value: unknown) => boolean>>,
 ): Promise<void> {
+  if (new Set(snapshots.map(item => item.category)).size !== snapshots.length) {
+    throw new Error('A save can contain only one snapshot per category.')
+  }
   await serialize(async () => {
     const database = await openDatabase()
     try {
@@ -393,7 +445,8 @@ async function writeSnapshots(
         const records = transaction.objectStore(RECORDS_STORE)
         const queue = transaction.objectStore(QUEUE_STORE)
         const recovery = transaction.objectStore(RECOVERY_STORE)
-        for (const { category, snapshot } of snapshots) {
+        let failure: unknown
+        for (const { category, snapshot, expected } of snapshots) {
           const validator = validators?.[category]
           if (validator && !validator(snapshot)) {
             transaction.abort()
@@ -403,17 +456,25 @@ async function writeSnapshots(
           const request = records.get(category)
           request.onsuccess = () => {
             const existing = request.result as SnapshotRecord | undefined
-            if (existing && validator && !validator(existing.snapshot)) {
-              addRecoveryRecord(recovery, category, existing, 'invalid-primary-record-replaced')
+            try {
+              const revision = nextRevision(existing, expected)
+              if (existing && validator && !validator(existing.snapshot)) {
+                addRecoveryRecord(recovery, category, existing, 'invalid-primary-record-replaced')
+              }
+              const queuedAt = Date.now()
+              records.put({ category, revision, updatedAt: queuedAt, snapshot } satisfies SnapshotRecord)
+              queue.put({ category, queuedAt, snapshot } satisfies PendingLocalChange)
+            } catch (error) {
+              failure = error
+              transaction.abort()
             }
-            const queuedAt = Date.now()
-            records.put({ category, updatedAt: queuedAt, snapshot } satisfies SnapshotRecord)
-            queue.put({ category, queuedAt, snapshot } satisfies PendingLocalChange)
           }
         }
         transaction.oncomplete = () => resolve()
-        transaction.onerror = () => reject(transaction.error ?? new Error('Could not save local IndexedDB data.'))
-        transaction.onabort = () => reject(transaction.error ?? new Error('Local IndexedDB write was aborted.'))
+        transaction.onabort = () => {
+          notifyConflict(failure)
+          reject(failure ?? transaction.error ?? new Error('Local IndexedDB write was aborted.'))
+        }
       })
     } finally {
       database.close()
@@ -422,16 +483,97 @@ async function writeSnapshots(
   dispatchDatabaseUpdate(snapshots.map(({ category }) => category))
 }
 
-export function writePrimarySnapshot<T>(
+type LocalSnapshots = Record<LocalDataCategory, unknown>
+const restorePointId = 'pre-restore-snapshot'
+
+export async function readRestorePoint(): Promise<unknown> {
+  const database = await openDatabase()
+  try {
+    return await new Promise((resolve, reject) => {
+      const transaction = database.transaction(RECOVERY_STORE, 'readonly')
+      const request = transaction.objectStore(RECOVERY_STORE).get(restorePointId)
+      transaction.oncomplete = () => resolve(request.result)
+      transaction.onabort = () => reject(transaction.error ?? new Error('The recovery point could not be read.'))
+    })
+  } finally {
+    database.close()
+  }
+}
+
+export async function restorePrimarySnapshots(
+  replacement: LocalSnapshots | ((point: unknown) => LocalSnapshots),
+  validators: Record<LocalDataCategory, (value: unknown) => boolean>,
+  expected: LocalRevisions,
+): Promise<void> {
+  const categories: LocalDataCategory[] = ['workouts', 'measurements', 'athletic']
+  await serialize(async () => {
+    const database = await openDatabase()
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const tx = database.transaction([RECORDS_STORE, QUEUE_STORE, RECOVERY_STORE], 'readwrite')
+        const records = tx.objectStore(RECORDS_STORE)
+        const queue = tx.objectStore(QUEUE_STORE)
+        const recovery = tx.objectStore(RECOVERY_STORE)
+        const reads = categories.map(category => records.get(category))
+        const point = recovery.get(restorePointId)
+        let failure: unknown
+        // IndexedDB executes requests in order. All three preimages are ready here
+        // and protected by the same transaction as the replacement writes.
+        point.onsuccess = () => {
+          try {
+            const next = typeof replacement === 'function' ? replacement(point.result) : replacement
+            const previous = {} as LocalSnapshots
+            for (const [index, category] of categories.entries()) {
+              const record = reads[index].result as SnapshotRecord | undefined
+              nextRevision(record, expected[category])
+              if (!record || record.category !== category || !validators[category](record.snapshot)) {
+                throw new Error(`Current ${category} data could not be secured. Restore was cancelled.`)
+              }
+              if (!validators[category](next[category])) throw new Error(`Invalid ${category} data. Restore was cancelled.`)
+              previous[category] = record.snapshot
+            }
+            const now = Date.now()
+            recovery.put({ id: restorePointId, createdAt: new Date(now).toISOString(), data: previous })
+            for (const category of categories) {
+              const snapshot = next[category]
+              records.put({ category, revision: expected[category] + 1, updatedAt: now, snapshot } satisfies SnapshotRecord)
+              queue.put({ category, queuedAt: now, snapshot } satisfies PendingLocalChange)
+            }
+          } catch (error) {
+            failure = error
+            tx.abort()
+          }
+        }
+        tx.oncomplete = () => resolve()
+        tx.onabort = () => {
+          const cause = failure ?? tx.error
+          notifyConflict(cause)
+          if (cause instanceof Error && cause.name === 'QuotaExceededError') {
+            reject(new Error('Insufficient browser storage to save the recovery point and restored data. Nothing was replaced.'))
+          } else {
+            reject(cause ?? new Error('The restore transaction was aborted. Nothing was replaced.'))
+          }
+        }
+      })
+    } finally {
+      database.close()
+    }
+  })
+  dispatchDatabaseUpdate(categories)
+}
+
+export async function writePrimarySnapshot<T>(
   category: LocalDataCategory,
   snapshot: T,
   isValid: (value: unknown) => value is T,
-): Promise<void> {
-  return writeSnapshots([{ category, snapshot }], { [category]: isValid })
+  expected: number,
+): Promise<number> {
+  await writeSnapshots([{ category, snapshot, expected }], { [category]: isValid })
+  return expected + 1
 }
 
 export function queueLocalSnapshots(
-  snapshots: { category: LocalDataCategory; snapshot: unknown }[],
+  snapshots: { category: LocalDataCategory; snapshot: unknown; expected: number }[],
 ): Promise<void> {
   return writeSnapshots(snapshots)
 }

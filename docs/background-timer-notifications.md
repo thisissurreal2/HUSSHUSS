@@ -12,7 +12,7 @@ This feature uses the iOS Home Screen PWA's Web Push support and a separate Clou
 
 ## Deploy the notification Worker
 
-1. Install the new dependency in the project: `npm install`. This updates `package-lock.json` for `@block65/webcrypto-web-push`.
+1. Install the locked dependencies with `npm ci`. Do not update the lockfile merely to deploy.
 2. Install or use Wrangler: `npx wrangler login`.
 3. Generate a VAPID key pair with `npx web-push generate-vapid-keys` (the command may download the `web-push` utility temporarily). Keep the private key secret; only the public key is used in the browser.
 4. Set the Worker secrets (paste each value when prompted):
@@ -25,7 +25,7 @@ This feature uses the iOS Home Screen PWA's Web Push support and a separate Clou
 
 ## App build and deploy
 
-Run `npm install`, `npm run build`, `npm run lint`, and `npm test`. Commit and push the intended files, then wait for the Pages deployment to succeed.
+Run `npm ci`, `npm run build`, `npm run lint`, and `npm test`. Review the [release verification checklist](./release-verification.md) before an authorized deployment. Use a reviewed Wrangler version rather than implicitly fetching an unreviewed latest release; record that version in the release evidence. Do not deploy production changes during local verification.
 
 ## iPhone setup and test
 
@@ -39,3 +39,9 @@ Web Push requires the installed Home Screen app on supported iOS versions (iOS 1
 ## Data safety
 
 The notification Worker stores only a Web Push subscription, a hash of a random per-install API token, and the current timer deadline/message. It does not read or write HUSHHUSS workout records, XP, measurements, or encrypted backups. No IndexedDB schema or workout data migration is part of this feature.
+
+## Production browser security policy
+
+The Vite production build emits `dist/_headers` for Cloudflare Pages static responses. The Content Security Policy allows connections to the app origin and, when configured, the exact HTTPS origin of `VITE_PUSH_API_URL`. A missing variable leaves only same-origin connections; an invalid URL fails the build rather than silently opening the policy. Existing inline React styles remain permitted; scripts must be same-origin. The policy does not apply to Pages Functions or the separate notification Worker, which supply their own response headers. The service worker script requests revalidation (`no-cache`). The production worker also manages a separate versioned cache of static assets for offline startup. Push delivery still requires connectivity and a supported, registered device.
+
+After deployment, inspect the headers on the actual Pages document and verify the installed PWA can register, schedule and cancel a notification. Vite's local development/preview server does not emulate Pages `_headers` processing.

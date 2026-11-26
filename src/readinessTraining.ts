@@ -2,6 +2,8 @@ import type { Workout, Exercise } from './workouts'
 import { getReadinessCategory, getReadinessFactors, type ReadinessCheckIn, type ReadinessCategory } from './readiness'
 import type { WorkoutRecord } from './workoutStorage'
 
+export const readinessRangeLabels = { ready: 'High readiness', caution: 'Caution range', recovery: 'Recovery range' } as const
+
 export type ReadinessRecommendation = {
   category: ReadinessCategory | 'missing'
   label: 'Train as planned' | 'Scale back' | 'Recovery recommended' | 'No check-in today'
@@ -56,6 +58,10 @@ export function createScaledWorkout(workout: Workout, reduction = 0.25): Workout
 
 export function chooseWorkoutPlan(workout: Workout, acceptScaleBack: boolean): Workout {
   return acceptScaleBack ? createScaledWorkout(workout) : workout
+}
+
+export function shouldScaleWorkout(checkIn: ReadinessCheckIn | undefined, consent: unknown): boolean {
+  return consent === true && getTrainingRecommendation(checkIn).category === 'caution'
 }
 
 function localDateFromTimestamp(timestamp: number): string {

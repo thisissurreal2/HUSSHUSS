@@ -1,3 +1,5 @@
+import { BodyTooLargeError, readBoundedUtf8 } from './boundedBody'
+
 export interface GitHubConnectionEnv {
   APP_ORIGIN?: string
   ALLOWED_REPOSITORY?: string
@@ -217,8 +219,11 @@ async function signValue(value: unknown, secret: string): Promise<string> {
 }
 
 async function verifyValue<T>(token: string, secret: string): Promise<T | null> {
+  // Bound signed inputs before decoding or cryptographic verification.
+  if (token.length > 4096) return null
   const [payload, signature, extra] = token.split('.')
-  if (!payload || !signature || extra !== undefined) return null
+  if (!payload || !signature || extra !== undefined
+    || !/^[A-Za-z0-9_-]+$/.test(payload) || !/^[A-Za-z0-9_-]{43}$/.test(signature)) return null
   try {
     const valid = await crypto.subtle.verify(
       'HMAC',
@@ -289,7 +294,7 @@ async function githubErrorDiagnostic(
 ): Promise<GitHubApiDiagnostic> {
   let payload: unknown
   try {
-    payload = await response.json()
+    payload = JSON.parse(await readBoundedUtf8(response, 64 * 1024))
   } catch {
     payload = null
   }
@@ -349,18 +354,10 @@ async function githubJson<T>(
     if (!response.ok) {
       throw new GitHubApiError(await githubErrorDiagnostic(response, stage, token, sensitiveValues))
     }
-    const declaredLength = Number(response.headers.get('Content-Length') ?? 0)
-    if (Number.isFinite(declaredLength) && declaredLength > maxResponseBytes) {
-      throw new GitHubApiError({
-        stage,
-        status: response.status,
-        code: 'RESPONSE_TOO_LARGE',
-        message: 'GitHub response exceeds the supported size.',
-      })
-    }
     try {
-      const text = await response.text()
-      if (new TextEncoder().encode(text).byteLength > maxResponseBytes) {
+      return JSON.parse(await readBoundedUtf8(response, maxResponseBytes)) as T
+    } catch (error) {
+      if (error instanceof BodyTooLargeError) {
         throw new GitHubApiError({
           stage,
           status: response.status,
@@ -368,8 +365,6 @@ async function githubJson<T>(
           message: 'GitHub response exceeds the supported size.',
         })
       }
-      return JSON.parse(text) as T
-    } catch (error) {
       if (error instanceof GitHubApiError) throw error
       throw new GitHubApiError({
         stage,
@@ -578,14 +573,16 @@ type ConnectionSession = VerifiedInstallation & {
 function cookieValue(request: Request, name: string): string | null {
   const cookieHeader = request.headers.get('Cookie')
   if (!cookieHeader) return null
+  let value: string | null = null
   for (const cookie of cookieHeader.split(';')) {
     const separator = cookie.indexOf('=')
     if (separator < 0) continue
     if (cookie.slice(0, separator).trim() === name) {
-      return cookie.slice(separator + 1).trim()
+      if (value !== null) return null
+      value = cookie.slice(separator + 1).trim()
     }
   }
-  return null
+  return value
 }
 
 export async function getSession(
@@ -596,10 +593,10 @@ export async function getSession(
   const value = cookieValue(request, SESSION_COOKIE)
   if (!value) return null
   const session = await verifyValue<ConnectionSession>(value, config.signingKey)
-  if (!session || !/^\d{1,20}$/.test(session.installationId)
-    || session.repository.toLowerCase() !== config.repository
-    || session.account.toLowerCase() !== config.repository.split('/')[0]
-    || !Number.isFinite(session.expiresAt) || session.expiresAt <= Date.now()) {
+  if (!isObject(session) || typeof session.installationId !== 'string' || !/^\d{1,20}$/.test(session.installationId)
+    || typeof session.repository !== 'string' || session.repository.toLowerCase() !== config.repository
+    || typeof session.account !== 'string' || session.account.toLowerCase() !== config.repository.split('/')[0]
+    || !Number.isSafeInteger(session.expiresAt) || session.expiresAt <= Date.now()) {
     return null
   }
   return session

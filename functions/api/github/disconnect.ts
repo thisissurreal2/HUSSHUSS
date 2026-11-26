@@ -3,11 +3,12 @@ import {
   clearSessionCookie,
   isConfigured,
   jsonResponse,
+  requestIsOnAppOrigin,
   type PagesContext,
 } from '../../_shared/github'
 
 export async function onRequestPost({ request, env }: PagesContext): Promise<Response> {
-  if (!isConfigured(env)) {
+  if (!isConfigured(env) || !requestIsOnAppOrigin(request, env)) {
     return jsonResponse({ error: 'connection_unavailable' }, 503)
   }
   const origin = request.headers.get('Origin')

@@ -1,155 +1,208 @@
-export type IsoProgrammeId = 'isometric' | 'tendon' | 'mobility'
-export type IsoSessionTemplateId = 'isometric-a' | 'isometric-b' | 'tendon-weekly' | 'mobility-flow'
-export type IsoTarget =
-  | { kind: 'hold'; minSeconds: number; maxSeconds: number; sides?: string[] }
-  | { kind: 'reps'; minReps: number; maxReps: number; sides?: string[] }
-export type IsoVariation = { id: string; name: string; resistance: 'bodyweight' | 'optional-dumbbell' | 'self-resisted' }
-export type IsoExerciseDefinition = {
-  id: string; name: string; focus: string
-  instructions: { setup: string; technique: string; area: string; mistakes: string; easier: string; harder: string; stop: string; breathing?: string }
-  target: IsoTarget; sets: number; restSeconds: number; variations: IsoVariation[]; painSensitive?: boolean
-}
-export type IsoSessionTemplate = { id: IsoSessionTemplateId; programmeId: IsoProgrammeId; name: string; description: string; durationMinutes: number; exercises: IsoExerciseDefinition[] }
-export type IsoProgramme = { id: IsoProgrammeId; name: string; description: string; frequency: string; sessionIds: IsoSessionTemplateId[] }
+import { getScheduledWorkoutForDate } from './workouts'
 
-export const isoProgrammes: IsoProgramme[] = [
-  { id: 'isometric', name: 'Isometric Training', description: 'Controlled holds for static strength, positional control and stability.', frequency: '2 sessions each week', sessionIds: ['isometric-a', 'isometric-b'] },
-  { id: 'tendon', name: 'Tendon Conditioning', description: 'Gradual, controlled lower-body loading. Adjust effort to your comfort and recovery.', frequency: '1 adjustable session each week', sessionIds: ['tendon-weekly'] },
-  { id: 'mobility', name: 'Flexibility & Mobility', description: 'A repeatable full-body routine for comfortable range of motion and movement quality.', frequency: '2 light sessions each week; optional extra mobility is always fine', sessionIds: ['mobility-flow'] },
-]
+type Focus = 'Strength' | 'Loading' | 'Stability' | 'Balance' | 'Flexibility' | 'Mobility'
+export type Movement = {
+  id: string
+  name: string
+  focus: Focus
+  muscles: string
+  equipment: string
+  load: boolean
+  sets: number
+  min: number
+  max: number
+  unit: 'hold' | 'stretch' | 'reps'
+  parts: readonly string[]
+  cue: string
+}
+const both = ['Left', 'Right']
+const single = ['Both']
+function movement(id: string, name: string, sets: number, target: number | [number, number], focus: Focus,
+  muscles: string, equipment: string, cue: string, parts: readonly string[] = single, load = false): Movement {
+  const [min, max] = typeof target === 'number' ? [target, target] : target
+  return { id, name, sets, min, max, focus, muscles, equipment, cue, parts, load,
+    unit: focus === 'Flexibility' ? 'stretch' : focus === 'Mobility' ? 'reps' : 'hold' }
+}
 
-const bodyweight: IsoVariation[] = [{ id: 'bodyweight', name: 'Bodyweight', resistance: 'bodyweight' }]
-const weighted = (name: string): IsoVariation[] => [...bodyweight, { id: `dumbbell-${name.toLowerCase().replace(/[^a-z0-9]+/g,'-')}`, name, resistance: 'optional-dumbbell' }]
-const selfResisted: IsoVariation[] = [
-  { id: 'self-resisted-towel-row', name: 'Self-resisted towel row', resistance: 'self-resisted' },
-  { id: 'self-resisted-towel-curl', name: 'Self-resisted towel curl', resistance: 'self-resisted' },
-]
-const how = (setup: string, technique: string, area: string, mistakes: string, easier: string, harder: string, stop: string, breathing?: string) => ({ setup, technique, area, mistakes, easier, harder, stop, breathing })
-const hold = (minSeconds: number, maxSeconds: number, sides?: string[]): IsoTarget => ({ kind: 'hold', minSeconds, maxSeconds, ...(sides ? { sides } : {}) })
-const reps = (minReps: number, maxReps: number, sides?: string[]): IsoTarget => ({ kind: 'reps', minReps, maxReps, ...(sides ? { sides } : {}) })
-const ex = (id: string, name: string, focus: string, sets: number, target: IsoTarget, instructions: IsoExerciseDefinition['instructions'], variations = bodyweight, restSeconds = 75, painSensitive = false): IsoExerciseDefinition => ({ id, name, focus, sets, target, instructions, variations, restSeconds, ...(painSensitive ? { painSensitive: true } : {}) })
+export const handstands = [
+  movement('wall-plank', 'Wall Plank Hold', 3, 30, 'Strength', 'Shoulders · trunk', 'Wall', 'Face a sturdy wall and place your hands at shoulder height. Step back, brace your trunk, and actively push away.'),
+  movement('pike', 'Feet-Elevated Pike Hold', 3, 20, 'Strength', 'Shoulders · trunk', 'Stable low platform', 'Place your feet on a stable low platform and hands on the floor. Raise your hips and push the floor away. Lower the platform if control is limited.'),
+  movement('wall-handstand', 'Wall-Facing Handstand Hold', 3, 15, 'Balance', 'Shoulders · wrists · trunk', 'Clear wall · non-slip floor', 'Use a controlled wall walk only if you can also walk down. Keep hands far enough from the wall for a controlled exit. Elevate the shoulders, push through the hands and stack ribs over pelvis.'),
+  movement('wall-duration', 'Handstand Duration Development', 3, [30, 45], 'Balance', 'Shoulders · wrists · trunk', 'Clear wall · non-slip floor', 'Keep the same wall-facing alignment and controlled exit. Build from a comfortable duration in small steps.'),
+] as const
+const stretch = (id: string, name: string, target: number | [number, number], muscles: string, cue: string, parts = both, equipment = 'None') =>
+  movement(id, name, 2, target, 'Flexibility', muscles, equipment, cue, parts)
 
-export const isoTemplates: IsoSessionTemplate[] = [
-  {
-    id: 'isometric-a', programmeId: 'isometric', name: 'Isometric Session A', description: 'Lower-body positions with balanced trunk and upper-body holds. Keep each effort controlled at roughly 7–8/10.', durationMinutes: 25,
-    exercises: [
-      ex('wall-sit', 'Wall Sit', 'Quadriceps', 2, hold(30,45), how('Stand with your back against a wall and feet about a step forward.','Slide down only to a comfortable depth; keep the whole foot grounded and hold steadily.','Front thighs and glutes should work.','Knees collapsing inward, feet too close, breath-holding, or forcing a deep angle.','Use a higher position or shorter hold.','Lower slightly or add a light dumbbell held at the chest.','Stop if you feel sharp or increasing knee pain.'), weighted('Goblet Wall Sit'),90,true),
-      ex('split-squat-hold', 'Split Squat Hold', 'Glutes · quadriceps', 2, hold(20,30,['Left leg','Right leg']), how('Take a stable split stance near a wall or sturdy support.','Bend both knees a little and hold a comfortable position; complete each side.','Front-leg thigh and glute, with a steady trunk.','Wobbling without support, front knee collapsing inward, or forcing depth.','Use a shallower hold and support with one hand.','Hold a dumbbell at your sides or lower slightly while keeping control.','Stop for sharp or increasing knee, hip or tendon pain.'), weighted('Weighted Split Squat Hold'),90,true),
-      ex('push-up-hold', 'Push-Up Hold', 'Chest · shoulders · trunk', 2, hold(20,30), how('Set up in a push-up position with hands under or just outside shoulders.','Hold near the bottom only within a comfortable range; keep the body in one line.','Chest, shoulders and trunk should share the effort.','Sagging hips, flared elbows, shrugged shoulders or holding your breath.','Hold from the knees or at an elevated surface.','Use a slightly lower but still controlled position.','Stop if shoulder, wrist or back pain increases.'), bodyweight,75,true),
-      ex('glute-bridge-hold', 'Glute Bridge Hold', 'Glutes · hamstrings', 2, hold(30,45), how('Lie on your back, knees bent and feet flat about hip-width.','Raise hips until your trunk and thighs form a comfortable line; hold without arching.','Glutes should do most of the work.','Pushing through the lower back, knees falling inward or feet too far away.','Use a lower bridge or shorter hold.','Place a light dumbbell securely across the hips.','Stop if you feel back pain or cramping that does not ease.'), weighted('Weighted Glute Bridge Hold'),75),
-      ex('side-plank', 'Side Plank', 'Obliques · shoulder stability', 2, hold(20,40,['Left side','Right side']), how('Lie on one side with elbow under shoulder and legs stacked or staggered.','Lift hips and hold a straight line; complete both sides.','Side trunk and supporting shoulder should work steadily.','Shoulder shrugged toward the ear, hips rotating, or breath-holding.','Bend knees and keep them on the floor.','Use a full-leg position or lengthen the hold gradually.','Stop if shoulder or back discomfort increases.'), bodyweight,60,true),
-      ex('calf-raise-hold', 'Calf Raise Hold', 'Calves', 2, hold(30,45), how('Stand near a wall or sturdy support with feet parallel.','Rise onto the balls of both feet and hold at a height you can control.','Calves should feel a steady effort, not sharp tendon pain.','Rolling the ankles outward, bouncing, or using unstable support.','Use a lower heel raise or seated position.','Hold a light dumbbell at your side.','Stop if Achilles or foot pain worsens.'), weighted('Dumbbell Calf Raise Hold'),75,true),
-    ],
-  },
-  {
-    id: 'isometric-b', programmeId: 'isometric', name: 'Isometric Session B', description: 'A shorter set of upper-body and calf holds. Stay controlled rather than chasing maximal effort.', durationMinutes: 20,
-    exercises: [
-      ex('glute-bridge-hold', 'Glute Bridge Hold', 'Glutes · hamstrings', 2, hold(30,45), how('Lie on your back with knees bent and feet flat.','Raise hips to a comfortable line and hold without arching your lower back.','Glutes should do most of the work.','Pushing through the lower back or letting knees fall inward.','Use a lower bridge or shorter hold.','Add a light dumbbell held securely over the hips.','Stop if you feel back pain or persistent cramping.'), weighted('Weighted Glute Bridge Hold'),75),
-      ex('single-leg-calf-hold', 'Single-Leg Calf Hold', 'Calves', 2, hold(20,30,['Left leg','Right leg']), how('Stand beside a wall or sturdy support. Shift onto one foot.','Rise onto the ball of that foot and hold at a controllable height, then switch sides.','Working calf and foot should feel a steady effort.','Losing balance, rolling the ankle or forcing a high position.','Use both feet or keep more weight through the other foot.','Hold a light dumbbell in the hand away from the wall.','Stop if Achilles or foot discomfort increases.'), weighted('Loaded Single-Leg Calf Hold'),90,true),
-      ex('pike-push-up-hold', 'Pike Push-Up Hold', 'Shoulders · arms', 2, hold(20,30), how('Set hands on a stable floor surface and raise hips into a comfortable pike.','Bend elbows slightly and hold without letting the head take your weight.','Shoulders and arms should work; keep neck relaxed.','Flared elbows, collapsing shoulders or forcing the head toward the floor.','Use a smaller pike or hands on an elevated stable surface.','Lower the shoulder position slightly while keeping control.','Stop for shoulder, wrist or neck pain.'), bodyweight,75,true),
-      ex('towel-row-curl', 'Self-Resisted Towel Row or Curl', 'Back · biceps', 2, hold(15,25), how('For a row, sit or stand and loop a towel around your hands only. Keep it away from doors and anchors.','Pull with one arm while the other hand resists smoothly; reverse roles. For a curl, pin the towel under one foot and curl while the hands provide controlled opposing force.','Back and biceps should feel a moderate, even effort.','Sudden jerks, twisting, breath-holding, or relying on an unstable anchor.','Use lighter opposing force and shorter holds.','Increase only your own opposing force gradually and consistently.','Stop if joints hurt or you cannot control the resistance.'), selfResisted,75),
-      ex('towel-grip-hold', 'Towel Grip Hold', 'Grip · forearms', 2, hold(20,30), how('Hold a small towel securely in both hands, arms relaxed by your sides.','Squeeze the towel steadily without straining the wrists.','Hands and forearms should feel a moderate effort.','Bending wrists sharply, shrugging, or gripping until pain.','Use a softer grip or shorter hold.','Squeeze a little more firmly while keeping wrists neutral.','Stop for numbness, tingling or wrist pain.'), [...bodyweight,{id:'dumbbell-farmer-hold',name:'Dumbbell Farmer Hold',resistance:'optional-dumbbell'}],60),
-    ],
-  },
-  {
-    id: 'tendon-weekly', programmeId: 'tendon', name: 'Tendon Conditioning', description: 'A controlled weekly loading session. Reduce the work or skip it if soreness, discomfort or recovery suggest that is the better choice.', durationMinutes: 20,
-    exercises: [
-      ex('tendon-wall-sit', 'Wall Sit', 'Quadriceps tendon area', 3, hold(30,45), how('Stand with your back against a wall and feet comfortably forward.','Slide to a tolerable position and hold. Use the same depth when comparing sessions.','Front thighs should work with tolerable effort.','Forcing a deep angle, knees collapsing inward or breath-holding.','Raise the position, shorten the hold, or skip if discomfort is increasing.','Lengthen the hold only within the target and when recent sessions were comfortable.','Stop if pain is sharp or worsening.'), weighted('Goblet Wall Sit'),90,true),
-      ex('standing-calf-raises', 'Standing Calf Raises', 'Calves', 3, reps(12,15), how('Stand on flat ground near a sturdy support.','Rise smoothly onto the balls of your feet and lower slowly through a comfortable range.','Calves should work steadily; use a controlled tempo.','Bouncing, rolling ankles, or dropping quickly.','Use both feet, reduce range, reps or resistance.','Hold a dumbbell at your side if comfortable.','Stop if calf or Achilles discomfort is worsening.'), weighted('Weighted Standing Calf Raises'),75,true),
-      ex('tibialis-raises', 'Tibialis Raises', 'Front of lower leg', 2, reps(15,20), how('Stand with your back against a wall, heels on the floor and feet forward.','Lift toes toward shins smoothly, then lower under control.','Muscles along the front of the lower legs should work.','Rocking the torso or lifting heels.','Use a smaller range or fewer reps.','Stand a little farther from the wall or add repetitions within the target.','Stop for sharp shin or ankle pain.'), bodyweight,60,true),
-      ex('single-leg-calf-raises', 'Single-Leg Calf Raises', 'Calves', 2, reps(8,12,['Left leg','Right leg']), how('Stand beside a wall or sturdy support and place weight on one foot.','Rise and lower slowly through a comfortable range; complete both sides.','Working calf should feel a controlled effort.','Bouncing, losing balance, or forcing end range.','Use both feet or fewer reps.','Hold a light dumbbell at your side if the prior work was comfortable.','Stop if tendon pain increases or movement becomes uncontrolled.'), weighted('Weighted Single-Leg Calf Raises'),90,true),
-    ],
-  },
-  {
-    id: 'mobility-flow', programmeId: 'mobility', name: 'Flexibility & Mobility Flow', description: 'A gentle, repeatable full-body routine. Move within a comfortable range and breathe easily.', durationMinutes: 18,
-    exercises: [
-      ex('ankle-knee-wall-rocks','Ankle Knee-to-Wall Rocks','Ankles',2,reps(10,10,['Left side','Right side']),how('Face a wall with one foot a short distance away.','Guide the knee toward the wall over the toes while keeping the heel down; change sides.','Ankle movement should feel smooth and comfortable.','Heel lifting or forcing the knee inward.','Move the foot closer or use a smaller range.','Move it slightly farther only while the heel stays down.','Stop if the ankle or foot hurts.','Let each breath stay relaxed.'),bodyweight,20,true),
-      ex('90-90-hip-rotations','90/90 Hip Rotations','Hips',2,reps(8,8,['Left side','Right side']),how('Sit with both knees bent and feet wider than hips. Use your hands behind you for support.','Rotate both knees gently from side to side without forcing an end position.','Hips should move comfortably; keep the spine relaxed.','Using momentum or pushing into pinching.','Keep hands supporting you and use a smaller range.','Sit taller or pause briefly at a comfortable point.','Stop if you feel pinching or pain.','Breathe out as you move, in as you return.'),bodyweight,20),
-      ex('adductor-rockbacks','Adductor Rockbacks','Inner thighs · hips',2,reps(10,10),how('Start on hands and knees. Extend one leg sideways with the foot planted comfortably.','Rock hips gently back and forward, then switch legs.','Inner thigh should feel a mild stretch, not strain.','Rounding the back or forcing the hips far back.','Use a shorter range or bend the extended knee.','Pause briefly at a comfortable range.','Stop if groin or hip pain occurs.','Breathe comfortably through each repetition.'),bodyweight,20),
-      ex('kneeling-hip-flexor-stretch','Kneeling Hip Flexor Stretch','Front of hips',2,hold(30,30,['Left side','Right side']),how('Kneel on a pad with one foot in front; use a wall for balance.','Gently tuck the pelvis and shift forward slightly, then switch sides.','Front of the rear hip should feel a mild stretch.','Arching the back or pushing far forward.','Place a cushion under the knee and reduce the shift.','Reach the same-side arm overhead only if comfortable.','Stop if knee or hip pain occurs.','Breathe out gently as you settle; never force the stretch.'),bodyweight,20),
-      ex('hamstring-stretch','Hamstring Stretch','Back of thighs',2,hold(30,30,['Left side','Right side']),how('Sit with one leg extended and the other relaxed, or lie on your back.','Hinge gently at the hips or raise the leg with a soft knee; switch sides.','Back of the thigh should feel a mild stretch.','Rounding hard through the back or pulling the toes aggressively.','Bend the knee slightly or use a strap without pulling hard.','Straighten the knee a little while keeping the stretch mild.','Stop for nerve-like tingling or sharp pain.','Breathe slowly and keep the jaw and shoulders relaxed.'),bodyweight,20),
-      ex('figure-four-stretch','Figure-Four Stretch','Glutes · outer hips',2,hold(30,30,['Left side','Right side']),how('Lie on your back and cross one ankle over the opposite thigh.','Bring the supporting leg toward you only until the hip stretch feels mild.','Glutes and outer hip should feel a comfortable stretch.','Pulling the knee forcefully or lifting the head and shoulders.','Keep the supporting foot on the floor.','Bring the thigh a little closer without rounding or pain.','Stop if knee or hip pain occurs.','Continue easy, unforced breathing.'),bodyweight,20),
-      ex('open-book-rotations','Open Book Rotations','Upper back · chest',2,reps(8,8,['Left side','Right side']),how('Lie on your side with knees bent and arms straight in front.','Open the top arm and rotate the upper back gently; follow the hand with your eyes and switch sides.','Rotation should feel comfortable through the upper back and chest.','Forcing the arm to the floor or letting knees roll apart.','Use a smaller arc and support the head.','Pause briefly in the open position if comfortable.','Stop for sharp back or shoulder pain.','Exhale as the arm opens, inhale as it returns.'),bodyweight,20),
-      ex('doorway-chest-stretch','Doorway Chest Stretch','Chest · front shoulders',2,hold(30,30),how('Place forearms on a stable doorway at a comfortable height.','Step forward gently until you feel a mild chest stretch.','Front of the chest should feel comfortable, not pinched.','Leaning bodyweight heavily or forcing the shoulders back.','Lower arms and reduce the step.','Raise the arm position slightly if the shoulder remains comfortable.','Stop if shoulder pain, numbness or tingling occurs.','Keep breathing normally; avoid long static holds immediately before heavy or explosive training.'),bodyweight,20),
-    ],
-  },
-]
+export const isoTemplates = {
+  upper: { name: 'Upper Body + Forearms + Ankles', kind: 'Conditioning', movements: [
+    movement('curl', 'Dumbbell Bicep Curl Hold', 3, 30, 'Strength', 'Biceps', 'Dumbbells', 'Keep elbows by your ribs and hold at about a right angle without leaning.', single, true),
+    movement('hammer', 'Dumbbell Hammer Curl Hold', 2, 30, 'Strength', 'Biceps · forearms', 'Dumbbells', 'Hold with palms facing inward and wrists straight. Keep your upper arms still.', single, true),
+    movement('triceps', 'Dumbbell Tricep Extension Hold', 3, 30, 'Strength', 'Triceps', 'Dumbbell', 'Support a light dumbbell with both hands. Hold with elbows bent in a comfortable range and ribs stacked. Use a supported lying position if overhead is uncomfortable.', single, true),
+    movement('lateral', 'Dumbbell Lateral Raise Hold', 2, 20, 'Strength', 'Side deltoids', 'Dumbbells', 'Hold the arms slightly forward of the body, below shoulder height if needed. Keep elbows soft.', single, true),
+    movement('wrist', 'Wrist Curl Hold', 2, 30, 'Loading', 'Wrist flexors', 'Light dumbbells · bench', 'Support forearms palms-up and hold the wrists near neutral against light resistance.', single, true),
+    movement('reverse-wrist', 'Reverse Wrist Curl Hold', 2, 30, 'Loading', 'Wrist extensors', 'Light dumbbells · bench', 'Support forearms palms-down and lift the knuckles slightly without lifting the elbows.', single, true),
+    movement('carry', "Dumbbell Farmer's Carry", 3, 30, 'Strength', 'Grip · trunk', 'Dumbbells', 'Walk a clear path in short controlled steps, with the weights at your sides and shoulders level.', single, true),
+    movement('calf', 'Single-Leg Calf Raise Hold', 3, 30, 'Loading', 'Calf · ankle', 'Wall or rail', 'Use hand support, rise onto the ball of one foot and hold without rolling the ankle.', both, true),
+    movement('tibialis', 'Tibialis Raise Hold', 2, 20, 'Strength', 'Front of shin', 'Wall', 'Lean back on a wall, keep heels down and lift the forefeet steadily.'),
+    handstands[0],
+  ] },
+  'upper-mobility': { name: 'Upper Body Flexibility & Mobility', kind: 'Mobility', movements: [
+    stretch('chest', 'Doorway Chest Stretch', 30, 'Chest', 'Set one forearm on a door frame and turn your chest away gently.', both, 'Doorway'),
+    stretch('cross-body', 'Cross-Body Shoulder Stretch', 30, 'Rear shoulder', 'Guide one arm across your chest while keeping the shoulder relaxed.'),
+    stretch('triceps-stretch', 'Overhead Triceps Stretch', 30, 'Triceps', 'Bend one elbow overhead with the ribs down. Guide the elbow gently.'),
+    stretch('biceps-wall', 'Biceps Wall Stretch', 30, 'Biceps', 'Place a low hand on the wall and slowly turn your torso away.', both, 'Wall'),
+    stretch('wrist-flexors', 'Wrist Flexor Stretch', 30, 'Wrist flexors', 'With palm up and elbow soft, gently guide your fingers down.'),
+    stretch('wrist-extensors', 'Wrist Extensor Stretch', 30, 'Wrist extensors', 'With palm down and elbow soft, gently guide the knuckles down.'),
+    stretch('child', "Child's Pose", 45, 'Back · shoulders', 'Sit hips towards heels and reach forward. Support the hips if needed.', single, 'Mat'),
+    movement('thoracic', 'Thoracic Rotation', 2, 10, 'Mobility', 'Upper back', 'Mat', 'From side lying, open the top arm and rotate through the upper back while keeping knees together.', both),
+    movement('cat-cow', 'Cat-Cow', 2, 12, 'Mobility', 'Spine', 'Mat', 'On hands and knees, move slowly between rounding and extending your spine as you breathe.'),
+  ] },
+  lower: { name: 'Lower Body + Hips + Knees', kind: 'Conditioning', movements: [
+    movement('spanish', 'Spanish Squat Hold', 3, 30, 'Loading', 'Quadriceps · knee', 'Purpose-built strap · fixed anchor', 'With a secure strap behind both knees, sit back into a comfortable upright squat. Use a shallow depth and steady foot pressure.'),
+    movement('split', 'Dumbbell Split Squat Hold', 2, 30, 'Strength', 'Glutes · quadriceps', 'Dumbbells · support', 'Use a stable split stance, bend both knees slightly and keep the front knee over the foot. Regress with bodyweight, a shallower hold and hand support.', both, true),
+    movement('copenhagen', 'Copenhagen Plank', 2, 20, 'Stability', 'Adductors · trunk', 'Sturdy bench', 'Support the top knee on a padded bench and the elbow under the shoulder. Keep hips stacked, using the lower foot for assistance as needed.', both),
+    movement('bridge', 'Glute Bridge Hold', 3, 30, 'Strength', 'Glutes', 'Mat', 'Drive through the feet and hold hips up without arching the back.'),
+    movement('bent-calf', 'Bent-Knee Calf Raise Hold', 3, 30, 'Loading', 'Calves · ankle', 'Wall or rail', 'Support your balance, bend the knees gently and hold both heels raised.', single, true),
+    movement('tibialis', 'Tibialis Raise Hold', 2, 20, 'Strength', 'Front of shin', 'Wall', 'Lean back on a wall, keep heels down and lift the forefeet steadily.'),
+    movement('short-foot', 'Short-Foot Hold', 2, 20, 'Stability', 'Foot arch', 'None', 'Keep heel and toe pads down and shorten the foot gently without curling the toes.', both),
+    movement('wall-sit', 'Wall Sit', 2, 30, 'Strength', 'Quadriceps · glutes', 'Wall', 'Slide into a comfortable hold with full foot contact. Stay higher if control or comfort drops.'),
+  ] },
+  'lower-mobility': { name: 'Lower Body Flexibility & Mobility', kind: 'Mobility', movements: [
+    stretch('hip-flexor', 'Kneeling Hip Flexor Stretch', 40, 'Hip flexors', 'Pad the rear knee, tuck the pelvis slightly and shift forward without arching.', both, 'Mat'),
+    stretch('quad', 'Standing Quadriceps Stretch', 30, 'Quadriceps', 'Hold a support and gently bring the heel back with knees near each other.', both, 'Wall or rail'),
+    stretch('hamstring', 'Seated Hamstring Stretch', 40, 'Hamstrings', 'Extend one leg with a soft knee and hinge forward from the hips.'),
+    stretch('butterfly', 'Butterfly Stretch', 45, 'Adductors', 'Bring soles together and lean slightly from the hips. Let your knees settle without pressing them down.', single),
+    stretch('figure-four', 'Figure-Four Glute Stretch', 30, 'Glutes', 'Lie back, cross one ankle above the opposite knee and draw the supporting leg towards you.', both, 'Mat'),
+    stretch('wall-calf', 'Wall Calf Stretch', 40, 'Calves', 'Face the wall with rear knee straight and rear heel grounded. Shift forward gently.', both, 'Wall'),
+    stretch('soleus', 'Bent-Knee Soleus Stretch', 30, 'Soleus', 'With the rear heel grounded, bend the rear knee slightly and move forwards.', both, 'Wall'),
+    movement('90-90', '90/90 Hip Switches', 2, 10, 'Mobility', 'Hip rotators', 'Mat', 'Sit with knees bent, then rotate both knees to each side without forcing range. Use hands for support.', both),
+    stretch('deep-squat', 'Deep Squat Hold', [30, 45], 'Hips · ankles', 'Hold a stable support and sit only as deep as you can breathe and control.', single, 'Sturdy support'),
+  ] },
+  posterior: { name: 'Posterior Chain + Full-Body Conditioning', kind: 'Conditioning', movements: [
+    movement('rdl', 'Dumbbell Romanian Deadlift Hold', 3, [20, 30], 'Loading', 'Hamstrings · glutes', 'Dumbbells', 'With soft knees, hinge at the hips and hold the dumbbells close at a height where your back stays steady.', single, true),
+    movement('single-bridge', 'Single-Leg Glute Bridge Hold', 2, 30, 'Strength', 'Glutes · hamstrings', 'Mat', 'Press through one foot and lift your hips. Keep pelvis level and use both feet if needed.', both),
+    movement('walkout', 'Hamstring Bridge Walkout Hold', 2, 20, 'Loading', 'Hamstrings', 'Mat', 'From a bridge, take small heel steps out and hold with hips level. Shorten the walkout if the hips drop.'),
+    movement('push-up', 'Isometric Push-Up Hold', 2, 20, 'Strength', 'Chest · triceps · shoulders', 'Floor or sturdy bench', 'Hold a controlled push-up position with elbows angled back and hips level. Raise your hands to reduce difficulty.'),
+    movement('external', 'Shoulder External Rotation Hold', 2, 20, 'Stability', 'Rotator cuff', 'Light band', 'Keep the elbow tucked at a right angle. Rotate the forearm out slightly and hold without turning the torso.', both),
+    movement('rotation', 'Dumbbell Forearm Pronation/Supination Hold', 2, 20, 'Loading', 'Forearm rotators', 'Light dumbbell · bench', 'Support the forearm with elbow bent. Hold light resistance in each direction through a comfortable range.', ['Left pronation', 'Left supination', 'Right pronation', 'Right supination'], true),
+    movement('balance', 'Single-Leg Balance Hold', 2, 30, 'Balance', 'Foot · hip stabilisers', 'Sturdy support', 'Stand tall on one leg beside a support and keep a soft knee. Use fingertips as needed.', both),
+    movement('toe', 'Toe-Flexion Hold', 2, 20, 'Strength', 'Foot flexors', 'Floor', 'Press toes gently into the floor and hold while keeping the ankle still.'),
+  ] },
+} as const
+export type TemplateId = keyof typeof isoTemplates
+export const isoWeek: readonly (TemplateId | null)[] = [null, 'upper', 'upper-mobility', null, 'lower', 'lower-mobility', 'posterior']
+export const isoDay = (date: string) => new Date(date + 'T12:00:00')
+export const dateKey = (date = new Date()) => [date.getFullYear(), String(date.getMonth() + 1).padStart(2, '0'), String(date.getDate()).padStart(2, '0')].join('-')
+export function isoOffset(date: string, days: number) {
+  const result = isoDay(date)
+  result.setDate(result.getDate() + days)
+  return dateKey(result)
+}
+export type Entry = { id: string; template: TemplateId; original: string; date: string; skipped: boolean }
+export type PartLog = { value: number | null; load: number | null; resistance: string; done: boolean; skipped?: boolean }
+export type ExerciseLog = { movement: Movement; rounds: PartLog[][]; skipped: boolean }
+export type Timer = { key: string; accumulated: number; startedAt: number | null }
+export type Session = { id: string; entry: Entry; startedAt: number; pausedAt: number | null; pausedMs: number;
+  index: number; round: number; part: number; exercises: ExerciseLog[]; timer: Timer | null; rest: Timer | null }
+export type Record = Session & { endedAt: number; duration: number; status: 'completed' | 'partial' }
+export type IsoData = { version: 1; level: number; since: string; changes: Entry[]; active: Session | null; history: Record[] }
+export const initialIso = (since = ''): IsoData => ({ version: 1, level: 1, since, changes: [], active: null, history: [] })
+export function scheduledEntry(date: string, changes: Entry[]): Entry | null {
+  const template = isoWeek[isoDay(date).getDay()]
+  if (!template) return null
+  const id = date + ':' + template
+  return changes.find(entry => entry.id === id) ?? { id, template, original: date, date, skipped: false }
+}
+export function startSession(entry: Entry, level: number, now = Date.now()): Session {
+  return { id: entry.id, entry, startedAt: now, pausedAt: null, pausedMs: 0, index: 0, round: 0, part: 0, timer: null, rest: null,
+    exercises: isoTemplates[entry.template].movements.map(move => {
+      const m = move.id === 'wall-plank' ? handstands[level - 1] : move
+      return { movement: m, skipped: false, rounds: Array.from({ length: m.sets }, () =>
+        m.parts.map(() => ({ value: null, load: null, resistance: '', done: false }))) }
+    }) }
+}
+export const elapsed = (timer: Timer | null, now: number): number => timer
+  ? timer.accumulated + (timer.startedAt === null ? 0 : Math.max(0, now - timer.startedAt)) : 0
+export const pauseTimer = (timer: Timer | null, now: number): Timer | null => timer
+  ? { ...timer, accumulated: elapsed(timer, now), startedAt: null } : null
+export function pauseSession(session: Session, now = Date.now()): Session {
+  return { ...session, pausedAt: Math.max(now, session.startedAt), timer: pauseTimer(session.timer, now), rest: pauseTimer(session.rest, now) }
+}
+export function setPart(session: Session, round: number, part: number, patch: Partial<PartLog>): Session {
+  return { ...session, exercises: session.exercises.map((ex, i) => i !== session.index ? ex : {
+    ...ex, rounds: ex.rounds.map((items, j) => j !== round ? items : items.map((item, k) => {
+      if (k !== part) return item
+      const updated = { ...item, ...patch }
+      return { ...updated, done: !updated.skipped && updated.value !== null && updated.value > 0 && updated.done }
+    })),
+  }) }
+}
+export function sessionProgress(session: Session) {
+  const parts = session.exercises.flatMap(ex => ex.rounds.flat())
+  return { done: parts.filter(part => part.done).length, total: parts.length }
+}
+export function finishSession(session: Session, now = Date.now()): Record | null {
+  const { done, total } = sessionProgress(session)
+  if (!done) return null
+  return { ...session, timer: null, rest: null, endedAt: Math.max(now, session.startedAt),
+    duration: Math.floor(Math.max(0, (session.pausedAt ?? now) - session.startedAt - session.pausedMs) / 1000),
+    status: done === total ? 'completed' : 'partial' }
+}
+export function gymOverlap(entry: Entry): string[] {
+  if (isoTemplates[entry.template].kind !== 'Conditioning') return []
+  const groups = { upper: /press|raise|triceps|curl|pull|row|carry/i, lower: /squat|leg press|leg curl|calf|deadlift|lunge/i,
+    posterior: /deadlift|leg curl|bridge|row|pull|push.up|press|carry|wrist/i }
+  const pattern = groups[entry.template as keyof typeof groups]
+  return [-1, 0, 1].flatMap(offset => {
+    const gym = getScheduledWorkoutForDate(isoDay(isoOffset(entry.date, offset)))
+    const movements = gym?.exercises.filter(x => pattern.test(x.name)) ?? []
+    return movements.length && gym ? [gym.name + ' (' + (offset === 0 ? 'same day' : offset < 0 ? 'day before' : 'day after')
+      + ') · ' + movements.map(x => x.name).join(', ')] : []
+  })
+}
+export function canMove(entry: Entry, date: string, today: string, entries: Entry[]) {
+  const kind = isoTemplates[entry.template].kind
+  return date >= today && isoWeek[isoDay(date).getDay()] != null && !entries.some(other => !other.skipped && other.id !== entry.id
+    && isoTemplates[other.template].kind === kind
+    && (other.date === date || (kind === 'Conditioning' && [isoOffset(date, -1), isoOffset(date, 1)].includes(other.date))))
+}
 
-export type IsoScheduleStatus = 'scheduled' | 'in-progress' | 'completed' | 'skipped' | 'rescheduled'
-export type IsoScheduleEntry = { id: string; templateId: IsoSessionTemplateId; programmeId: IsoProgrammeId; originalDate: string; scheduledDate: string; status: IsoScheduleStatus; optional: boolean; updatedAt: number }
-export type IsoLoggedSet = { id: string; weightKg: number | null; reps: number | null; durationSeconds: number | null; leftValue: number | null; rightValue: number | null; completed: boolean }
-export type IsoExerciseLog = { exerciseId: string; name: string; focus: string; variationId: string; sets: IsoLoggedSet[]; completed: boolean; skipped: boolean }
-export type IsoRecoveryCheck = { soreness: number; discomfort: number; recovery: 'good' | 'usual' | 'low'; adjusted: boolean }
-export type ActiveIsoSession = { id: string; scheduleId: string; templateId: IsoSessionTemplateId; programmeId: IsoProgrammeId; scheduledDate: string; originalScheduledDate: string; startedAt: number; currentExerciseIndex: number; exercises: IsoExerciseLog[]; timerDeadline: number | null; timerRemainingSeconds: number; timerSide: number; restTimerDeadline: number | null; restTimerRemainingSeconds: number; paused: boolean; pausedAt: number | null; pausedDurationMs: number; recoveryCheck: IsoRecoveryCheck | null; rpe: number | null; notes: string; painNotes: string }
-export type IsoSessionRecord = ActiveIsoSession & { completedAt: number; durationSeconds: number; status: 'completed' | 'partial' }
-
-export function getIsoTemplate(id: string): IsoSessionTemplate | undefined { return isoTemplates.find((item) => item.id === id) }
-export function getIsoProgramme(id: IsoProgrammeId): IsoProgramme { return isoProgrammes.find((item) => item.id === id)! }
-export function localDateKey(date = new Date()): string { return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2,'0')}-${String(date.getDate()).padStart(2,'0')}` }
-export function dateFromKey(key: string): Date { return new Date(`${key}T12:00:00`) }
-export function addLocalDays(key: string, amount: number): string { const date = dateFromKey(key); date.setDate(date.getDate()+amount); return localDateKey(date) }
-function weekday(key: string): number { return dateFromKey(key).getDay() }
-const isoWeekPlan: Record<number, { recovery: boolean; sessions: IsoSessionTemplateId[] }> = {
-  0: { recovery: true, sessions: ['mobility-flow'] },
-  1: { recovery: false, sessions: ['isometric-a'] },
-  2: { recovery: false, sessions: ['mobility-flow'] },
-  3: { recovery: true, sessions: [] },
-  4: { recovery: false, sessions: ['isometric-b'] },
-  5: { recovery: false, sessions: ['tendon-weekly'] },
-  6: { recovery: true, sessions: [] },
+const object = (v: unknown): v is { [key: string]: unknown } => Boolean(v && typeof v === 'object' && !Array.isArray(v))
+const int = (v: unknown, min: number, max = Number.MAX_SAFE_INTEGER): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= min && v <= max
+const date = (v: unknown): v is string => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v) && dateKey(isoDay(v)) === v
+const entryValid = (v: unknown): v is Entry => object(v) && typeof v.template === 'string' && Object.hasOwn(isoTemplates, v.template)
+  && date(v.date) && date(v.original) && v.id === v.original + ':' + v.template && typeof v.skipped === 'boolean'
+const validTimer = (v: unknown) => v === null || (object(v) && typeof v.key === 'string' && int(v.accumulated, 0) && (v.startedAt === null || int(v.startedAt, 0)))
+function validPart(v: unknown) {
+  return object(v) && (v.value === null || int(v.value, 1, 86400))
+    && (v.load === null || (typeof v.load === 'number' && Number.isFinite(v.load) && v.load >= 0 && v.load <= 1000))
+    && typeof v.resistance === 'string' && v.resistance.length <= 80
+    && (v.skipped === undefined || typeof v.skipped === 'boolean')
+    && typeof v.done === 'boolean' && (!v.done || (v.value !== null && !v.skipped))
 }
-export function scheduleTemplateIdsForDate(key: string): IsoSessionTemplateId[] { return isoWeekPlan[weekday(key)].sessions }
-export function isRecoveryDay(key: string): boolean { return isoWeekPlan[weekday(key)].recovery }
-export function isRecoveryOrUnavailableDay(key: string, templateId: IsoSessionTemplateId): boolean { return templateId !== 'mobility-flow' && isRecoveryDay(key) }
-export function canRescheduleIsoTemplate(templateId: IsoSessionTemplateId, date: string, entries: IsoScheduleEntry[], excludedId?: string): boolean {
-  if (!validDate(date) || isRecoveryOrUnavailableDay(date, templateId)) return false
-  if (templateId === 'mobility-flow') return true
-  if (scheduleTemplateIdsForDate(date).some((planned) => planned !== 'mobility-flow')) return false
-  return !entries.some((entry) => entry.id !== excludedId && entry.scheduledDate === date && entry.status !== 'skipped' && entry.templateId !== 'mobility-flow')
+function validSession(v: unknown): v is Session {
+  if (!object(v) || !entryValid(v.entry) || v.id !== v.entry.id || !int(v.startedAt, 0)
+    || !(v.pausedAt === null || int(v.pausedAt, v.startedAt)) || !int(v.pausedMs, 0)
+    || !validTimer(v.timer) || !validTimer(v.rest) || !Array.isArray(v.exercises)) return false
+  const defs: readonly Movement[] = isoTemplates[v.entry.template].movements
+  if (v.exercises.length !== defs.length || !int(v.index, 0, defs.length - 1)) return false
+  const current = v.exercises[v.index]
+  return object(current) && Array.isArray(current.rounds) && int(v.round, 0, current.rounds.length - 1)
+    && Array.isArray(current.rounds[v.round]) && int(v.part, 0, current.rounds[v.round].length - 1)
+    && v.exercises.every((ex, index) => {
+    if (!object(ex) || !object(ex.movement) || !Array.isArray(ex.rounds) || typeof ex.skipped !== 'boolean') return false
+    const options: readonly Movement[] = defs[index].id === 'wall-plank' ? handstands : [defs[index]]
+    const m = options.find(option => JSON.stringify(option) === JSON.stringify(ex.movement))
+    return Boolean(m && ex.rounds.length === m.sets && ex.rounds.every(round => Array.isArray(round) && round.length === m.parts.length && round.every(validPart)))
+  })
 }
-function scheduleId(templateId: IsoSessionTemplateId, date: string): string { return `${templateId}:${date}` }
-export function getScheduleWindow(today: string, overrides: IsoScheduleEntry[], days=7): IsoScheduleEntry[] {
-  const from=addLocalDays(today,-7), to=addLocalDays(today,days), generated:IsoScheduleEntry[]=[]
-  for(let date=from;date<=to;date=addLocalDays(date,1)) for(const templateId of scheduleTemplateIdsForDate(date)) {
-    const id=scheduleId(templateId,date), saved=overrides.find((entry)=>entry.id===id), template=getIsoTemplate(templateId)!
-    generated.push(saved??{id,templateId,programmeId:template.programmeId,originalDate:date,scheduledDate:date,status:'scheduled',optional:template.programmeId==='mobility',updatedAt:0})
-  }
-  const generatedIds=new Set(generated.map((entry)=>entry.id))
-  // A rescheduled entry must remain visible even when its original date has
-  // moved outside this rolling window. Otherwise an unstarted session could
-  // disappear permanently after a week.
-  const moved=overrides.filter((entry)=>entry.status==='rescheduled'&&!generatedIds.has(entry.id))
-  return [...generated,...moved].filter((entry)=>entry.scheduledDate>=from&&entry.scheduledDate<=to).sort((a,b)=>a.scheduledDate.localeCompare(b.scheduledDate)||a.id.localeCompare(b.id))
+export function isIsoData(value: unknown): value is IsoData {
+  if (!object(value) || value.version !== 1 || !int(value.level, 1, 4) || !(value.since === '' || date(value.since))
+    || !Array.isArray(value.changes) || !value.changes.every(entryValid)
+    || !Array.isArray(value.history) || !value.history.every(r => object(r) && int(r.startedAt, 0)
+      && int(r.endedAt, r.startedAt) && int(r.duration, 0) && (r.status === 'completed' || r.status === 'partial') && validSession(r))
+    || !(value.active === null || validSession(value.active))) return false
+  const ids = value.history.map(r => r.id)
+  return new Set(ids).size === ids.length && (!value.active || !ids.includes(value.active.id))
+    && new Set(value.changes.map(e => e.id)).size === value.changes.length
 }
-export function createIsoActiveSession(entry:IsoScheduleEntry,now=Date.now(),recoveryCheck:IsoRecoveryCheck|null=null):ActiveIsoSession {
-  const template=getIsoTemplate(entry.templateId); if(!template)throw new Error('The selected IsoTeFle session is unavailable.')
-  if(entry.programmeId!==template.programmeId)throw new Error('The scheduled programme does not match its session.')
-  return {id:globalThis.crypto?.randomUUID?.()??`isotefle-${now}-${Math.random().toString(36).slice(2)}`,scheduleId:entry.id,templateId:entry.templateId,programmeId:entry.programmeId,scheduledDate:entry.scheduledDate,originalScheduledDate:entry.originalDate,startedAt:now,currentExerciseIndex:0,exercises:template.exercises.map((item)=>({exerciseId:item.id,name:item.name,focus:item.focus,variationId:item.variations[0].id,sets:Array.from({length:item.sets},(_,index)=>({id:`${now.toString(36)}-${item.id}-${index}`,weightKg:null,reps:null,durationSeconds:null,leftValue:null,rightValue:null,completed:false})),completed:false,skipped:false})),timerDeadline:null,timerRemainingSeconds:0,timerSide:0,restTimerDeadline:null,restTimerRemainingSeconds:0,paused:false,pausedAt:null,pausedDurationMs:0,recoveryCheck,rpe:null,notes:'',painNotes:''}
-}
-export function getTendonAdjustment(check:IsoRecoveryCheck):'standard'|'reduce'|'skip-or-reschedule' { if(check.discomfort>=4||check.soreness>=7||check.recovery==='low')return 'skip-or-reschedule'; if(check.discomfort>0||check.soreness>=4)return 'reduce'; return 'standard' }
-export function applyTendonAdjustment(session:ActiveIsoSession,adjusted:boolean):ActiveIsoSession {
-  const template=getIsoTemplate(session.templateId); if(session.programmeId!=='tendon'||!template)return session
-  return {...session,recoveryCheck:session.recoveryCheck?{...session.recoveryCheck,adjusted}:null,exercises:template.exercises.map((definition)=>{
-    const current=session.exercises.find((item)=>item.exerciseId===definition.id),count=adjusted?Math.max(1,definition.sets-1):definition.sets
-    return {exerciseId:definition.id,name:definition.name,focus:definition.focus,variationId:current?.variationId??definition.variations[0].id,sets:Array.from({length:count},(_,index)=>current?.sets[index]??({id:`${session.id}-${definition.id}-${index}`,weightKg:null,reps:null,durationSeconds:null,leftValue:null,rightValue:null,completed:false})),completed:false,skipped:false}
-  })}
-}
-export function updateIsoSet(session:ActiveIsoSession,exerciseId:string,setId:string,change:(set:IsoLoggedSet)=>IsoLoggedSet):ActiveIsoSession { return {...session,exercises:session.exercises.map((exercise)=>exercise.exerciseId!==exerciseId?exercise:{...exercise,sets:exercise.sets.map((set)=>set.id===setId?change(set):set)})} }
-export function setIsoExerciseStatus(session:ActiveIsoSession,exerciseId:string,status:'completed'|'skipped'):ActiveIsoSession { return {...session,currentExerciseIndex:Math.min(session.currentExerciseIndex+1,session.exercises.length-1),timerDeadline:null,timerRemainingSeconds:0,timerSide:0,exercises:session.exercises.map((item)=>item.exerciseId!==exerciseId?item:{...item,completed:status==='completed',skipped:status==='skipped'})} }
-export function moveIsoExercise(session:ActiveIsoSession,index:number):ActiveIsoSession { if(!Number.isInteger(index)||index<0||index>=session.exercises.length)return session; return {...session,currentExerciseIndex:index,timerDeadline:null,timerRemainingSeconds:0,timerSide:0} }
-export function createIsoSessionRecord(session:ActiveIsoSession,completedAt:number,rpe=session.rpe,notes=session.notes,painNotes=session.painNotes):IsoSessionRecord { const exercises=session.exercises.map((item)=>({...item,sets:item.sets.map((set)=>({...set}))})); const pausedMs=session.pausedDurationMs+(session.pausedAt===null?0:Math.max(0,completedAt-session.pausedAt)); return {...session,exercises,timerDeadline:null,restTimerDeadline:null,paused:false,pausedAt:null,completedAt,durationSeconds:Math.max(0,Math.floor((completedAt-session.startedAt-pausedMs)/1000)),status:exercises.every((item)=>item.completed)?'completed':'partial',rpe,notes:notes.trim(),painNotes:painNotes.trim()} }
-
-function isObject(value:unknown):value is Record<string,unknown>{return typeof value==='object'&&value!==null&&!Array.isArray(value)}
-function validDate(value:unknown):value is string{return typeof value==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(value)&&localDateKey(dateFromKey(value))===value}
-function validSet(value:unknown):value is IsoLoggedSet {if(!isObject(value)||typeof value.id!=='string'||!value.id||typeof value.completed!=='boolean')return false;return (value.weightKg===null||typeof value.weightKg==='number'&&Number.isFinite(value.weightKg)&&value.weightKg>=0)&&(value.reps===null||Number.isInteger(value.reps)&&(value.reps as number)>=0)&&(value.durationSeconds===null||Number.isInteger(value.durationSeconds)&&(value.durationSeconds as number)>=0)&&(value.leftValue===null||Number.isInteger(value.leftValue)&&(value.leftValue as number)>=0)&&(value.rightValue===null||Number.isInteger(value.rightValue)&&(value.rightValue as number)>=0)&&(!value.completed||value.reps!==null||value.durationSeconds!==null||value.leftValue!==null||value.rightValue!==null)}
-function validRecovery(value:unknown):value is IsoRecoveryCheck{return isObject(value)&&Number.isInteger(value.soreness)&&(value.soreness as number)>=0&&(value.soreness as number)<=10&&Number.isInteger(value.discomfort)&&(value.discomfort as number)>=0&&(value.discomfort as number)<=10&&['good','usual','low'].includes(value.recovery as string)&&typeof value.adjusted==='boolean'}
-export function isIsoScheduleEntry(value:unknown):value is IsoScheduleEntry {if(!isObject(value))return false;const template=getIsoTemplate(value.templateId as string);return typeof value.id==='string'&&!!value.id&&!!template&&value.programmeId===template.programmeId&&validDate(value.originalDate)&&validDate(value.scheduledDate)&&['scheduled','in-progress','completed','skipped','rescheduled'].includes(value.status as string)&&typeof value.optional==='boolean'&&Number.isFinite(value.updatedAt)&&(value.status!=='rescheduled'||value.originalDate!==value.scheduledDate)}
-function validExerciseLog(value:unknown,definition:IsoExerciseDefinition):value is IsoExerciseLog {return isObject(value)&&value.exerciseId===definition.id&&typeof value.name==='string'&&typeof value.focus==='string'&&definition.variations.some((variant)=>variant.id===value.variationId)&&Array.isArray(value.sets)&&value.sets.length<=20&&value.sets.every(validSet)&&typeof value.completed==='boolean'&&typeof value.skipped==='boolean'}
-export function isIsoSessionRecord(value:unknown):value is IsoSessionRecord {
-  if(!isObject(value)||!isActiveIsoSession(value))return false
-  const record=value as ActiveIsoSession & {completedAt:number;durationSeconds:number;status:'completed'|'partial'}
-  if(!Number.isFinite(record.completedAt)||record.completedAt<record.startedAt||!Number.isInteger(record.durationSeconds)||record.durationSeconds<0||!['completed','partial'].includes(record.status))return false
-  return (record.status!=='completed'||record.exercises.every((item)=>item.completed))
-    && (record.status!=='partial'||record.exercises.some((item)=>item.skipped||!item.completed))
-}
-export function isActiveIsoSession(value:unknown):value is ActiveIsoSession {if(!isObject(value)||typeof value.id!=='string'||!value.id||typeof value.scheduleId!=='string'||!validDate(value.scheduledDate)||!validDate(value.originalScheduledDate)||!Number.isFinite(value.startedAt)||!Number.isInteger(value.currentExerciseIndex)||!Array.isArray(value.exercises)||!(value.timerDeadline===null||Number.isFinite(value.timerDeadline))||!Number.isInteger(value.timerRemainingSeconds)||(value.timerRemainingSeconds as number)<0||(value.timerRemainingSeconds as number)>3600||!Number.isInteger(value.timerSide)||!([0,1].includes(value.timerSide as number))||!(value.restTimerDeadline===null||Number.isFinite(value.restTimerDeadline))||!Number.isInteger(value.restTimerRemainingSeconds)||(value.restTimerRemainingSeconds as number)<0||(value.restTimerRemainingSeconds as number)>3600||typeof value.paused!=='boolean'||!(value.pausedAt===null||Number.isFinite(value.pausedAt))||!Number.isFinite(value.pausedDurationMs)||(value.pausedDurationMs as number)<0||!(value.recoveryCheck===null||validRecovery(value.recoveryCheck))||(value.rpe!==null&&(!Number.isInteger(value.rpe)||(value.rpe as number)<1||(value.rpe as number)>10))||typeof value.notes!=='string'||value.notes.length>2000||typeof value.painNotes!=='string'||value.painNotes.length>2000)return false;const template=getIsoTemplate(value.templateId as string);return !!template&&value.programmeId===template.programmeId&&value.exercises.length===template.exercises.length&&(value.currentExerciseIndex as number)>=0&&(value.currentExerciseIndex as number)<value.exercises.length&&value.exercises.every((item,index)=>validExerciseLog(item,template.exercises[index]))}

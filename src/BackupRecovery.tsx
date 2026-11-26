@@ -3,17 +3,19 @@ import {
   createEncryptedBackup,
   createEncryptedBackupWithFingerprint,
   createPlainBackup,
+  fingerprintBackupData,
   getCurrentBackupFingerprint,
   getRestoreSafetyDate,
   parseBackup,
+  parseBackupFile,
   restoreBackup,
   restorePreviousDataSnapshot,
   type BackupBundle,
 } from './backupStorage'
-import { forgetPairingSecret, getPairingSecret, MIN_PAIRING_SECRET_LENGTH, pairingHeaders, savePairingSecret } from './pairing'
+import { forgetPairingSecret, MIN_PAIRING_SECRET_LENGTH, savePairingSecret } from './pairing'
 import { getPendingLocalChanges } from './localSyncQueue'
-import { withConnectionTimeout } from './connectionRequest'
-import { readRemoteSyncState, writeRemoteSyncState, type RemoteSyncState } from './localDatabase'
+import { ConnectionError, disconnectDevice, prepareInstallation, requestGitHubStatus, verifyInstallation, type GitHubConnectionStatus } from './githubConnection'
+import { readRemoteSyncState, writeRemoteSyncState, type LocalRevisions, type RemoteSyncState } from './localDatabase'
 import {
   downloadRemoteBackup,
   getRemoteBackupStatus,
@@ -41,45 +43,8 @@ function formatBytes(bytes: number): string {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`
 }
 
-type GitHubConnectionStatus =
-  | { kind: 'checking' }
-  | { kind: 'not-configured' }
-  | { kind: 'not-connected' }
-  | { kind: 'connected'; verifiedAt: string }
-  | { kind: 'verification-unavailable' }
-  | { kind: 'unavailable' }
-
-async function requestGitHubStatus(): Promise<GitHubConnectionStatus> {
-  const response = await fetch('/api/github/status', { cache: 'no-store', credentials: 'same-origin', headers: pairingHeaders() })
-  if (response.status === 401) return { kind: 'not-connected' }
-  if (response.status === 503) {
-    const value: unknown = await response.json().catch(() => null)
-    if (typeof value === 'object' && value !== null && !Array.isArray(value)
-      && 'configured' in value && value.configured === true
-      && 'error' in value && value.error === 'verification_unavailable') {
-      return { kind: 'verification-unavailable' }
-    }
-  }
-  if (!response.ok) throw new Error('Connection status is unavailable.')
-  const value: unknown = await response.json()
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    throw new Error('Invalid connection status.')
-  }
-  const status = value as Record<string, unknown>
-  if (status.configured === false && status.connected === false) return { kind: 'not-configured' }
-  if (status.configured === true && status.connected === false) return { kind: 'not-connected' }
-  if (status.configured === true && status.connected === true && status.verified === true
-    && status.account === 'thisissurreal2'
-    && status.repository === 'thisissurreal2/HUSSHUSS-data'
-    && status.visibility === 'private'
-    && typeof status.verifiedAt === 'string'
-    && Number.isFinite(Date.parse(status.verifiedAt))) {
-    return { kind: 'connected', verifiedAt: status.verifiedAt }
-  }
-  throw new Error('Invalid connection status.')
-}
-
-export function BackupRecovery({ onRestored }: { onRestored: () => void }) {
+export function BackupRecovery({ onRestored, getRevisions, active = true }: { onRestored: () => void; getRevisions: () => LocalRevisions; active?: boolean }) {
+  const feedbackRef = useRef<HTMLDivElement>(null)
   const fileInput = useRef<HTMLInputElement>(null)
   const [exportPassphrase, setExportPassphrase] = useState('')
   const [confirmPassphrase, setConfirmPassphrase] = useState('')
@@ -89,7 +54,7 @@ export function BackupRecovery({ onRestored }: { onRestored: () => void }) {
   const [pendingCount, setPendingCount] = useState<number | null>(null)
   const [githubStatus, setGithubStatus] = useState<GitHubConnectionStatus>({ kind: 'checking' })
   const [connectionBusy, setConnectionBusy] = useState(false)
-  const [existingConnectionOpen, setExistingConnectionOpen] = useState(false)
+  const [pairingInput, setPairingInput] = useState('')
   const [existingInstallState, setExistingInstallState] = useState<string | null>(null)
   const [installationId, setInstallationId] = useState('')
   const [connectionMessage, setConnectionMessage] = useState<string | null>(() => {
@@ -107,22 +72,60 @@ export function BackupRecovery({ onRestored }: { onRestored: () => void }) {
   const [cloudSyncBusy, setCloudSyncBusy] = useState(false)
   const [cloudSyncMessage, setCloudSyncMessage] = useState<string | null>(null)
   const [cloudSyncError, setCloudSyncError] = useState<string | null>(null)
+  const [cloudExpanded, setCloudExpanded] = useState(false)
   const [remoteRestoreCandidate, setRemoteRestoreCandidate] = useState<{
     bundle: BackupBundle
     remote: RemoteBackupInfo
   } | null>(null)
-  const [restoreSafetyDate] = useState(getRestoreSafetyDate)
+  const [restoreSafetyDate, setRestoreSafetyDate] = useState<string | null>(null)
+  const [recoveryReadError, setRecoveryReadError] = useState(false)
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const remoteStatusRequest = useRef<symbol | null>(null)
+
+  useEffect(() => {
+    if (active && (error || cloudSyncError)) feedbackRef.current?.focus()
+  }, [active, error, cloudSyncError])
+
+  useEffect(() => {
+    let active = true
+    void getRestoreSafetyDate().then(date => {
+      if (active) setRestoreSafetyDate(date)
+    }).catch(() => { if (active) setRecoveryReadError(true) })
+    return () => { active = false }
+  }, [])
+
+  // Open the disclosure when an operation reports feedback, not in a render effect.
+  function reportCloudSyncError(value: string) {
+    setCloudSyncError(value)
+    setCloudExpanded(true)
+  }
+
+  function reportCloudSyncMessage(value: string) {
+    setCloudSyncMessage(value)
+    setCloudExpanded(true)
+  }
+
+  function handleCloudAuthorization(cause: unknown) {
+    if (!(cause instanceof RemoteSyncError)) return
+    if (cause.code === 'pairing_required') setGithubStatus({ kind: 'pairing-required' })
+    else if (cause.code === 'not_connected') setGithubStatus({ kind: 'not-connected' })
+    else if (cause.code === 'installation_not_verified') setGithubStatus({ kind: 'verification-unavailable' })
+    else return
+    setConnectionMessage('Cloud backup requires a verified connection. Check the connection for this browser before retrying.')
+  }
 
   async function refreshCloudBackupStatus() {
+    const request = Symbol()
+    remoteStatusRequest.current = request
     try {
       const [remote, savedState, fingerprint] = await Promise.all([
         getRemoteBackupStatus(),
         readRemoteSyncState(),
         getCurrentBackupFingerprint(),
       ])
+      if (request !== remoteStatusRequest.current) return
       setCloudSyncError(null)
       setRemoteBackupStatus(remote)
       setRemoteSyncState(savedState)
@@ -131,8 +134,11 @@ export function BackupRecovery({ onRestored }: { onRestored: () => void }) {
       setRemoteChangesPending(savedState
         ? !remote.exists || remote.sha !== savedState.sha
         : remote.exists)
-    } catch {
-      setCloudSyncError('Could not check the remote backup or local sync state. No data was changed.')
+    } catch (cause) {
+      if (request !== remoteStatusRequest.current) return
+      handleCloudAuthorization(cause)
+      setRemoteBackupStatus(null)
+      reportCloudSyncError('Could not check the remote backup or local sync state. No data was changed.')
     }
   }
 
@@ -156,7 +162,15 @@ export function BackupRecovery({ onRestored }: { onRestored: () => void }) {
   useEffect(() => {
     if (githubStatus.kind !== 'connected') return
     const timer = window.setTimeout(() => { void refreshCloudBackupStatus() }, 0)
-    return () => window.clearTimeout(timer)
+    return () => {
+      window.clearTimeout(timer)
+      remoteStatusRequest.current = null
+      setRemoteRestoreCandidate(null)
+      setRemoteBackupStatus(null)
+      setCloudPassphrase('')
+      setCloudSyncMessage(null)
+      setCloudSyncError(null)
+    }
   }, [githubStatus.kind])
 
   useEffect(() => {
@@ -188,114 +202,76 @@ export function BackupRecovery({ onRestored }: { onRestored: () => void }) {
     }
   }
 
-  async function prepareExistingInstallation() {
-    if (!getPairingSecret()) {
-      const entered = window.prompt('Enter your HUSSHUSS pairing secret.')
-      if (!entered || entered.trim().length < MIN_PAIRING_SECRET_LENGTH) {
-        setConnectionMessage('A pairing secret of at least 32 characters is required.')
-        return
-      }
-      savePairingSecret(entered)
+  function connectionFailure(cause: unknown) {
+    setExistingInstallState(null)
+    if (cause instanceof ConnectionError && cause.needsPairing) {
+      forgetPairingSecret()
+      setGithubStatus({ kind: 'pairing-required' })
     }
+    setConnectionMessage(cause instanceof ConnectionError ? cause.message : 'Connection could not be confirmed. Check status before retrying.')
+  }
+
+  async function pairDevice() {
     setConnectionBusy(true)
     setConnectionMessage(null)
     try {
-      const value: unknown = await withConnectionTimeout(async (signal) => {
-        const response = await fetch('/api/github/connect-existing', {
-          cache: 'no-store',
-          credentials: 'same-origin',
-          headers: pairingHeaders(),
-          signal,
-        })
-        if (response.status === 401) forgetPairingSecret()
-        if (!response.ok) throw new Error('Connection setup is unavailable.')
-        return await response.json()
-      })
-      if (typeof value !== 'object' || value === null || Array.isArray(value)
-        || !('configured' in value) || value.configured !== true
-        || !('state' in value) || typeof value.state !== 'string') {
-        throw new Error('Invalid connection setup response.')
+      savePairingSecret(pairingInput)
+      setPairingInput('')
+      const status = await requestGitHubStatus()
+      setGithubStatus(status)
+      if (status.kind === 'pairing-required') {
+        forgetPairingSecret()
+        setConnectionMessage('Pairing was not accepted. Check the pairing secret and try again.')
       }
-      setExistingInstallState(value.state)
-      setExistingConnectionOpen(true)
     } catch {
-      setConnectionMessage('Could not start secure verification. Check the connection and try again.')
+      setConnectionMessage('Could not complete pairing on this device. Check browser storage and connection status.')
+    } finally {
+      setConnectionBusy(false)
+    }
+  }
+
+  async function prepareExistingInstallation() {
+    setConnectionBusy(true)
+    setConnectionMessage(null)
+    try {
+      setExistingInstallState(await prepareInstallation())
+    } catch (cause) {
+      connectionFailure(cause)
     } finally {
       setConnectionBusy(false)
     }
   }
 
   async function connectExistingInstallation() {
-    if (!existingInstallState || !/^\d{1,20}$/.test(installationId)) {
-      setConnectionMessage('Enter the numeric installation ID from your GitHub installation settings.')
-      return
-    }
-
+    if (!existingInstallState || !/^\d{1,20}$/.test(installationId)) return
     setConnectionBusy(true)
     setConnectionMessage(null)
     try {
-      const { response, value } = await withConnectionTimeout(async (signal) => {
-        const response = await fetch('/api/github/connect-existing', {
-          method: 'POST',
-          cache: 'no-store',
-          credentials: 'same-origin',
-          headers: { ...pairingHeaders(), 'Content-Type': 'application/json' },
-          body: JSON.stringify({ state: existingInstallState, installationId }),
-          signal,
-        })
-        return { response, value: await response.json() as unknown }
-      })
-      if (!response.ok) {
-        setConnectionMessage(response.status === 502
-          ? 'GitHub could not be reached to verify this installation. Try again shortly.'
-          : 'GitHub did not verify this installation for the required app, account, permission, and private repository.')
-        setExistingInstallState(null)
-        return
-      }
-      if (typeof value !== 'object' || value === null || Array.isArray(value)
-        || !('configured' in value) || value.configured !== true
-        || !('connected' in value) || value.connected !== true
-        || !('verified' in value) || value.verified !== true
-        || !('account' in value) || value.account !== 'thisissurreal2'
-        || !('repository' in value) || value.repository !== 'thisissurreal2/HUSSHUSS-data'
-        || !('visibility' in value) || value.visibility !== 'private'
-        || !('verifiedAt' in value) || typeof value.verifiedAt !== 'string'
-        || !Number.isFinite(Date.parse(value.verifiedAt))) {
-        setConnectionMessage('The connection service returned an invalid verification response.')
-        setExistingInstallState(null)
-        return
-      }
-
-      setGithubStatus({ kind: 'connected', verifiedAt: value.verifiedAt })
-      setConnectionMessage('The existing private repository installation was verified for this device.')
+      setGithubStatus(await verifyInstallation(existingInstallState, installationId))
+      setConnectionMessage('The private repository installation was verified for this device.')
       setExistingInstallState(null)
-      setExistingConnectionOpen(false)
       setInstallationId('')
-    } catch {
-      setConnectionMessage('Could not verify the installation. Check the connection and try again.')
-      setExistingInstallState(null)
+    } catch (cause) {
+      connectionFailure(cause)
     } finally {
       setConnectionBusy(false)
     }
   }
 
   async function disconnectGitHub() {
-    if (busy || cloudSyncBusy) return
-    if (!window.confirm('Disconnect this device from the verified GitHub connection? This does not revoke the GitHub App installation.')) return
+    if (connectionBusy || busy || cloudSyncBusy) return
+    if (!window.confirm('Disconnect this browser from GitHub backup? Your local records, remote backup and GitHub App installation will be kept.')) return
     setConnectionBusy(true)
     setConnectionMessage(null)
     try {
-      const response = await fetch('/api/github/disconnect', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json' },
-        body: '{}',
-      })
-      if (!response.ok) throw new Error('Could not disconnect this device.')
-      setConnectionMessage('This device is disconnected. The GitHub App installation was not revoked.')
-      await refreshGitHubStatus()
-    } catch {
-      setConnectionMessage('Could not disconnect. Check the connection and try again.')
+      await disconnectDevice()
+      forgetPairingSecret()
+      setGithubStatus({ kind: 'pairing-required' })
+      setRemoteSyncState(null)
+      setConnectionMessage('This browser is disconnected from GitHub backup.')
+    } catch (cause) {
+      connectionFailure(cause)
+      if (!(cause instanceof ConnectionError && cause.needsPairing)) await refreshGitHubStatus()
     } finally {
       setConnectionBusy(false)
     }
@@ -308,12 +284,12 @@ export function BackupRecovery({ onRestored }: { onRestored: () => void }) {
     const replacingReviewedRemote = reviewedRemoteInfo !== null
     const recreatingMissingRemote = reviewedRemote === 'new'
     if (remoteChangesPending && !replacingReviewedRemote && !recreatingMissingRemote) {
-      setCloudSyncError('The remote backup changed or this device has no matching baseline. Download and review it before replacing anything.')
+      reportCloudSyncError('The remote backup changed or this device has no matching baseline. Download and review it before replacing anything.')
       return
     }
     if (recreatingMissingRemote && (remoteBackupStatus.exists || !remoteSyncState)) return
     if (cloudPassphrase.length < 12) {
-      setCloudSyncError('Use the encrypted-backup passphrase with at least 12 characters.')
+      reportCloudSyncError('Use the encrypted-backup passphrase with at least 12 characters.')
       return
     }
     const confirmation = replacingReviewedRemote
@@ -339,7 +315,7 @@ export function BackupRecovery({ onRestored }: { onRestored: () => void }) {
       if (!expectedRemoteMatches) {
         setRemoteBackupStatus(currentRemote)
         setRemoteChangesPending(true)
-        setCloudSyncError('The remote backup changed before upload. Nothing was overwritten; check the current version and review it before trying again.')
+        reportCloudSyncError('The remote backup changed before upload. Nothing was overwritten; check the current version and review it before trying again.')
         return
       }
 
@@ -370,28 +346,39 @@ export function BackupRecovery({ onRestored }: { onRestored: () => void }) {
       try {
         await writeRemoteSyncState(savedState)
       } catch {
-        setCloudSyncError('The encrypted backup was uploaded, but this device could not save its sync marker. Refresh status before retrying.')
         await refreshCloudBackupStatus()
+        reportCloudSyncError('The encrypted backup was uploaded, but this device could not save its sync marker. Check remote status before retrying.')
         return
       }
-      const currentFingerprint = await getCurrentBackupFingerprint()
       setRemoteSyncState(savedState)
       setRemoteBackupStatus({ exists: true, sha: uploaded.sha, size: uploaded.size })
+      let currentFingerprint: string
+      try {
+        currentFingerprint = await getCurrentBackupFingerprint()
+      } catch {
+        setLocalFingerprint(null)
+        setRemoteBackupStatus(null)
+        reportCloudSyncError('The encrypted backup was uploaded. Check remote status again to compare it with the latest local data.')
+        return
+      }
       setLocalFingerprint(currentFingerprint)
       setLocalChangesPending(currentFingerprint !== snapshotFingerprint)
       setRemoteChangesPending(false)
-      setCloudSyncMessage(currentFingerprint === snapshotFingerprint
+      reportCloudSyncMessage(currentFingerprint === snapshotFingerprint
         ? `Encrypted backup uploaded as revision ${uploaded.revision}.`
         : `Revision ${uploaded.revision} was uploaded; local data changed during the upload and still needs syncing.`)
     } catch (cause) {
+      handleCloudAuthorization(cause)
       if (cause instanceof RemoteSyncError && cause.code === 'remote_conflict') {
-        if (cause.remote) {
-          setRemoteBackupStatus(cause.remote)
-          setRemoteChangesPending(true)
-        }
-        setCloudSyncError('Another device changed the remote backup. Nothing was overwritten; download and review the current version.')
+        setRemoteBackupStatus(cause.remote)
+        setRemoteChangesPending(true)
+        reportCloudSyncError(cause.remote === null
+          ? 'The remote backup changed during upload. Nothing was overwritten; check remote backup status before retrying.'
+          : 'The remote backup changed. Nothing was overwritten; review the current remote status before choosing which version to keep.')
+      } else if (cause instanceof RemoteSyncError && cause.code === 'payload_too_large') {
+        reportCloudSyncError('The encrypted backup exceeds the 50 MB cloud upload limit. Local data was not changed.')
       } else {
-        setCloudSyncError('Could not upload the encrypted backup. Local data was not changed; check the connection and try again.')
+        reportCloudSyncError('Could not upload the encrypted backup. Local data was not changed; check the connection and try again.')
       }
     } finally {
       setCloudPassphrase('')
@@ -403,7 +390,7 @@ export function BackupRecovery({ onRestored }: { onRestored: () => void }) {
     if (busy || cloudSyncBusy) return
     if (githubStatus.kind !== 'connected') return
     if (cloudPassphrase.length < 12) {
-      setCloudSyncError('Enter the encrypted-backup passphrase with at least 12 characters.')
+      reportCloudSyncError('Enter the encrypted-backup passphrase with at least 12 characters.')
       return
     }
     setCloudSyncBusy(true)
@@ -415,19 +402,20 @@ export function BackupRecovery({ onRestored }: { onRestored: () => void }) {
       if (!downloaded) {
         setRemoteBackupStatus({ exists: false })
         setRemoteChangesPending(Boolean(remoteSyncState))
-        setCloudSyncMessage('No remote backup exists. Local data has not been changed.')
+        reportCloudSyncMessage('No remote backup exists. Local data has not been changed.')
         return
       }
       const bundle = await parseBackup(downloaded.backup, cloudPassphrase)
       setRemoteBackupStatus({ exists: true, sha: downloaded.remote.sha, size: downloaded.remote.size })
       setRemoteRestoreCandidate({ bundle, remote: downloaded.remote })
-      setCloudSyncMessage(
+      reportCloudSyncMessage(
         `Validated revision ${downloaded.remote.revision}: ${bundle.data.workouts.history.length} workouts, `
         + `${bundle.data.measurements.sessions.length} measurement sessions, and `
         + `${bundle.data.athletic.records.length} athletic records. No local data has been changed.`,
       )
-    } catch {
-      setCloudSyncError('The remote backup could not be downloaded or validated. Check the passphrase and connection; local data was not changed.')
+    } catch (cause) {
+      handleCloudAuthorization(cause)
+      reportCloudSyncError('The remote backup could not be downloaded or validated. Check the passphrase and connection; local data was not changed.')
     } finally {
       setCloudPassphrase('')
       setCloudSyncBusy(false)
@@ -442,18 +430,20 @@ export function BackupRecovery({ onRestored }: { onRestored: () => void }) {
     setCloudSyncError(null)
     setCloudSyncMessage(null)
     let localDataReplaced = false
+    const expected = getRevisions()
     try {
       const latestRemote = await getRemoteBackupStatus()
       if (!latestRemote.exists || latestRemote.sha !== remoteRestoreCandidate.remote.sha) {
         setRemoteBackupStatus(latestRemote)
         setRemoteChangesPending(true)
         setRemoteRestoreCandidate(null)
-        setCloudSyncError('The remote backup changed after validation. Download and review the latest version before restoring.')
+        reportCloudSyncError('The remote backup changed after validation. Download and review the latest version before restoring.')
         return
       }
-      await restoreBackup(remoteRestoreCandidate.bundle)
+      const restored = await restoreBackup(remoteRestoreCandidate.bundle, expected)
       localDataReplaced = true
-      const fingerprint = await getCurrentBackupFingerprint()
+      // A second tab can already have edited the database after the restore committed.
+      const fingerprint = await fingerprintBackupData(restored)
       const savedState: RemoteSyncState = {
         id: 'github-backup-v1',
         sha: remoteRestoreCandidate.remote.sha,
@@ -464,14 +454,13 @@ export function BackupRecovery({ onRestored }: { onRestored: () => void }) {
       }
       await writeRemoteSyncState(savedState)
       setRemoteSyncState(savedState)
-      setLocalFingerprint(fingerprint)
-      setLocalChangesPending(false)
       setRemoteChangesPending(false)
       setRemoteRestoreCandidate(null)
-      setCloudSyncMessage(`Revision ${savedState.revision} was restored. A safety snapshot of the previous local data is available.`)
+      reportCloudSyncMessage(`Revision ${savedState.revision} was restored. A safety snapshot of the previous local data is available.`)
       onRestored()
-    } catch {
-      setCloudSyncError(localDataReplaced
+    } catch (cause) {
+      handleCloudAuthorization(cause)
+      reportCloudSyncError(localDataReplaced
         ? 'The remote data was restored, but this device could not save its sync marker. A local recovery snapshot is available; check status before syncing.'
         : 'The remote backup could not be restored. Check local storage and the recovery snapshot before trying again.')
       if (localDataReplaced) {
@@ -499,7 +488,7 @@ export function BackupRecovery({ onRestored }: { onRestored: () => void }) {
     setBusy(true)
     try {
       downloadJson(await createEncryptedBackup(exportPassphrase), 'encrypted')
-      setMessage('Encrypted backup downloaded. Keep the passphrase separate; it cannot be recovered.')
+      setMessage('Encrypted backup prepared for download. Keep the passphrase separate so you can restore it.')
       setExportPassphrase('')
       setConfirmPassphrase('')
     } catch (cause) {
@@ -519,7 +508,7 @@ export function BackupRecovery({ onRestored }: { onRestored: () => void }) {
     setBusy(true)
     try {
       downloadJson(await createPlainBackup(), 'plaintext')
-      setMessage('Plaintext backup downloaded. Anyone with the file can read its contents.')
+      setMessage('Plaintext backup prepared for download. Anyone with the file can read its contents.')
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Could not create the backup.')
     } finally {
@@ -535,8 +524,7 @@ export function BackupRecovery({ onRestored }: { onRestored: () => void }) {
     setMessage(null)
     setValidatedBundle(null)
     try {
-      if (selectedFile.size > 50_000_000) throw new Error('This backup is too large to import (maximum 50 MB).')
-      const bundle = await parseBackup(await selectedFile.text(), importPassphrase)
+      const bundle = await parseBackupFile(selectedFile, importPassphrase)
       setValidatedBundle(bundle)
       setImportPassphrase('')
       const workoutCount = bundle.data.workouts.history.length
@@ -559,7 +547,7 @@ export function BackupRecovery({ onRestored }: { onRestored: () => void }) {
     setMessage(null)
     setBusy(true)
     try {
-      await restoreBackup(validatedBundle)
+      await restoreBackup(validatedBundle, getRevisions())
       onRestored()
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Restore failed.')
@@ -572,12 +560,12 @@ export function BackupRecovery({ onRestored }: { onRestored: () => void }) {
 
   async function restorePrevious() {
     if (cloudSyncBusy) return
-    if (!window.confirm('Restore the three HUSSHUSS data stores from the last pre-restore safety snapshot? The current local state will become the new rollback snapshot.')) return
+    if (!window.confirm('Restore your records from the last local recovery point? Your current records will become the new recovery point.')) return
     setError(null)
     setMessage(null)
     setBusy(true)
     try {
-      await restorePreviousDataSnapshot()
+      await restorePreviousDataSnapshot(getRevisions())
       onRestored()
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Could not restore the safety snapshot.')
@@ -599,11 +587,14 @@ export function BackupRecovery({ onRestored }: { onRestored: () => void }) {
         <div className="weekly-chip">LOCAL FIRST</div>
       </div>
 
-      <section className="backup-status panel">
+      <nav className="backup-section-nav" aria-label="Backup sections"><a href="#backup-connection">Remote connection</a><a href="#backup-files">Encrypted file</a><a href="#backup-restore">Restore &amp; recovery</a></nav>
+      {(message || error || cloudSyncError) && <div className="backup-feedback" ref={feedbackRef} tabIndex={-1}>{message && <p className="backup-message" role="status">{message}</p>}{error && <p className="backup-error" role="alert">{error}</p>}{cloudSyncError && <p className="backup-error" role="alert">{cloudSyncError}</p>}</div>}
+      <section className="backup-status panel" id="backup-connection">
         <div>
-          <div className="eyebrow">CROSS-DEVICE SYNC</div>
+          <div className="eyebrow">REMOTE CONNECTION</div>
           <h2>
             {githubStatus.kind === 'connected' ? 'Private repository verified'
+              : githubStatus.kind === 'pairing-required' ? 'Pair this browser'
               : githubStatus.kind === 'not-connected' ? 'Not connected'
                 : githubStatus.kind === 'not-configured' ? 'Connection setup unavailable'
                     : githubStatus.kind === 'verification-unavailable' ? 'Unable to verify connection'
@@ -613,6 +604,8 @@ export function BackupRecovery({ onRestored }: { onRestored: () => void }) {
           <p aria-live="polite">
             {githubStatus.kind === 'connected'
               ? `Verified ${new Intl.DateTimeFormat('en', { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(githubStatus.verifiedAt))}. ${'thisissurreal2/HUSSHUSS-data'} is private.`
+              : githubStatus.kind === 'pairing-required'
+                ? 'Enter your HUSHHUSS device pairing code to check the GitHub connection. Use the pairing code supplied by the app owner.'
               : githubStatus.kind === 'not-connected'
                 ? 'No GitHub installation is connected to this device. Fitness data remains local.'
                 : githubStatus.kind === 'not-configured'
@@ -624,28 +617,19 @@ export function BackupRecovery({ onRestored }: { onRestored: () => void }) {
                     : 'Checking with the secure connection service…'}
           </p>
           <p>Cloud transfer is limited to encrypted backups and requires a verified private repository connection for this device.</p>
+          {githubStatus.kind === 'not-connected' && <details className="gym-disclosure backup-setup"><summary>Connection setup instructions</summary><p>In GitHub, install the HUSHHUSS GitHub App on the private thisissurreal2/HUSSHUSS-data repository only. If it is already installed, open Settings → Applications → Installed GitHub Apps → Configure. Copy the numeric ID at the end of the installation URL, then choose Connect this device here.</p><p>This uses an existing GitHub App installation. Pairing verifies this browser; it does not upload your records.</p></details>}
           {connectionMessage && <p className="connection-message" role="status">{connectionMessage}</p>}
           <div className="backup-actions connection-actions">
-            {githubStatus.kind === 'not-connected' && (
-              <>
-                <button
-                  className="button-primary"
-                  type="button"
-                  disabled={connectionBusy || cloudSyncBusy}
-                  onClick={() => { window.location.assign('/api/github/connect') }}
-                >
-                  Install GitHub App
-                </button>
-                <button
-                  className="button-secondary"
-                  type="button"
-                  disabled={connectionBusy || cloudSyncBusy}
-                  onClick={() => void prepareExistingInstallation()}
-                >
-                  Already installed? Connect this device
-                </button>
-              </>
-            )}
+            {githubStatus.kind === 'pairing-required' && <>
+              <label>Device pairing code<input type="password" autoComplete="off" value={pairingInput}
+                onChange={(event) => setPairingInput(event.target.value)} /></label>
+              <button type="button" className="button-primary" disabled={connectionBusy || pairingInput.trim().length < MIN_PAIRING_SECRET_LENGTH}
+                onClick={() => void pairDevice()}>Pair this browser</button>
+            </>}
+            {githubStatus.kind === 'not-connected' && !existingInstallState && <button className="button-primary"
+              type="button" disabled={connectionBusy || cloudSyncBusy} onClick={() => void prepareExistingInstallation()}>
+              Connect this device
+            </button>}
             {(githubStatus.kind === 'connected' || githubStatus.kind === 'verification-unavailable') && (
               <button className="button-secondary" type="button" disabled={connectionBusy || cloudSyncBusy} onClick={() => void disconnectGitHub()}>
                 Disconnect this device
@@ -660,7 +644,7 @@ export function BackupRecovery({ onRestored }: { onRestored: () => void }) {
               Check status
             </button>
           </div>
-          {existingConnectionOpen && githubStatus.kind === 'not-connected' && (
+          {existingInstallState && githubStatus.kind === 'not-connected' && (
             <div className="existing-installation-connect">
               <label>
                 <span>GitHub installation ID</span>
@@ -691,7 +675,6 @@ export function BackupRecovery({ onRestored }: { onRestored: () => void }) {
                   type="button"
                   disabled={connectionBusy || cloudSyncBusy}
                   onClick={() => {
-                    setExistingConnectionOpen(false)
                     setExistingInstallState(null)
                     setInstallationId('')
                   }}
@@ -704,11 +687,11 @@ export function BackupRecovery({ onRestored }: { onRestored: () => void }) {
         </div>
         <div className="backup-queue-count">
           <strong>{pendingCount === null ? '—' : pendingCount}</strong>
-          <span>data areas staged locally</span>
+          <span>local data areas awaiting a backup</span>
         </div>
       </section>
 
-      <section className="backup-panel panel">
+      <details className="backup-panel panel backup-cloud" open={cloudExpanded} onToggle={event => setCloudExpanded(event.currentTarget.open)}><summary>Remote encrypted backup</summary>
         <div>
           <div className="eyebrow">ENCRYPTED CLOUD BACKUP</div>
           <h2>Sync an encrypted backup</h2>
@@ -720,7 +703,7 @@ export function BackupRecovery({ onRestored }: { onRestored: () => void }) {
           {githubStatus.kind !== 'connected'
             ? 'Connect and verify the private repository before using encrypted cloud backup.'
             : remoteBackupStatus === null
-              ? 'Checking remote backup status…'
+              ? cloudSyncError ? 'Remote backup status is unconfirmed.' : 'Checking remote backup status…'
               : remoteBackupStatus.exists
                 ? `A remote encrypted backup exists (${formatBytes(remoteBackupStatus.size)}).`
                 : 'No remote backup exists yet.'}
@@ -737,6 +720,7 @@ export function BackupRecovery({ onRestored }: { onRestored: () => void }) {
               : ''}
           </p>
         )}
+        {remoteSyncState && <p className="backup-sync-baseline">Last recorded remote version: {new Date(remoteSyncState.updatedAt).toLocaleString()}. This timestamp alone does not verify that a file can be restored.</p>}
         <label className="backup-passphrase-import">
           <span>Encryption passphrase · 12 characters minimum</span>
           <input
@@ -750,7 +734,7 @@ export function BackupRecovery({ onRestored }: { onRestored: () => void }) {
           <button
             className="button-secondary"
             type="button"
-            disabled={githubStatus.kind !== 'connected' || cloudSyncBusy || busy}
+            disabled={githubStatus.kind !== 'connected' || connectionBusy || cloudSyncBusy || busy}
             onClick={() => void refreshCloudBackupStatus()}
           >
             Check remote backup
@@ -758,7 +742,7 @@ export function BackupRecovery({ onRestored }: { onRestored: () => void }) {
           <button
             className="button-primary"
             type="button"
-            disabled={githubStatus.kind !== 'connected' || cloudSyncBusy || busy || !localChangesPending
+            disabled={githubStatus.kind !== 'connected' || connectionBusy || cloudSyncBusy || busy || !localChangesPending
               || remoteChangesPending || remoteBackupStatus === null || cloudPassphrase.length < 12}
             onClick={() => void uploadCloudBackup()}
           >
@@ -768,7 +752,7 @@ export function BackupRecovery({ onRestored }: { onRestored: () => void }) {
             <button
               className="button-secondary"
               type="button"
-              disabled={githubStatus.kind !== 'connected' || cloudSyncBusy || busy || cloudPassphrase.length < 12}
+              disabled={githubStatus.kind !== 'connected' || connectionBusy || cloudSyncBusy || busy || cloudPassphrase.length < 12}
               onClick={() => void uploadCloudBackup(remoteRestoreCandidate.remote)}
             >
               Keep local data and replace remote
@@ -778,7 +762,7 @@ export function BackupRecovery({ onRestored }: { onRestored: () => void }) {
             <button
               className="button-secondary"
               type="button"
-              disabled={githubStatus.kind !== 'connected' || cloudSyncBusy || busy || cloudPassphrase.length < 12}
+              disabled={githubStatus.kind !== 'connected' || connectionBusy || cloudSyncBusy || busy || cloudPassphrase.length < 12}
               onClick={() => void uploadCloudBackup('new')}
             >
               Create a new remote backup
@@ -787,7 +771,7 @@ export function BackupRecovery({ onRestored }: { onRestored: () => void }) {
           <button
             className="button-secondary"
             type="button"
-            disabled={githubStatus.kind !== 'connected' || cloudSyncBusy || busy
+            disabled={githubStatus.kind !== 'connected' || connectionBusy || cloudSyncBusy || busy
               || remoteBackupStatus?.exists !== true || cloudPassphrase.length < 12}
             onClick={() => void validateRemoteBackup()}
           >
@@ -797,7 +781,7 @@ export function BackupRecovery({ onRestored }: { onRestored: () => void }) {
             <button
               className="button-primary"
               type="button"
-              disabled={githubStatus.kind !== 'connected' || cloudSyncBusy || busy}
+              disabled={githubStatus.kind !== 'connected' || connectionBusy || cloudSyncBusy || busy}
               onClick={() => void restoreRemoteBackup()}
             >
               Restore validated remote backup
@@ -805,10 +789,10 @@ export function BackupRecovery({ onRestored }: { onRestored: () => void }) {
           )}
         </div>
         {cloudSyncMessage && <p className="backup-message" role="status">{cloudSyncMessage}</p>}
-        {cloudSyncError && <p className="backup-error" role="alert">{cloudSyncError}</p>}
-      </section>
 
-      <section className="backup-panel panel">
+      </details>
+
+      <section className="backup-panel panel" id="backup-files">
         <div className="performance-section-heading">
           <div>
             <div className="eyebrow">EXPORT</div>
@@ -830,16 +814,15 @@ export function BackupRecovery({ onRestored }: { onRestored: () => void }) {
           <button className="button-primary" type="button" disabled={busy || cloudSyncBusy} onClick={() => void exportEncrypted()}>
             {busy ? 'Preparing…' : 'Download encrypted backup'}
           </button>
-          <button className="button-secondary" type="button" disabled={busy || cloudSyncBusy} onClick={() => void exportPlaintext()}>Download plaintext JSON</button>
-        </div>
+        </div><details className="gym-disclosure backup-advanced"><summary>Advanced · unencrypted export</summary><p>This readable file contains personal training and measurement data. Use only when you specifically need an unencrypted copy.</p><div className="backup-actions"><button className="button-secondary" type="button" disabled={busy || cloudSyncBusy} onClick={() => void exportPlaintext()}>Download plaintext JSON</button></div></details>
       </section>
 
-      <section className="backup-panel panel">
+      <section className="backup-panel panel" id="backup-restore">
         <div>
           <div className="eyebrow">RECOVERY</div>
           <h2>Restore from a backup</h2>
         </div>
-        <p>Choose a HUSSHUSS JSON backup. It is fully validated before any data is changed; the current three data stores are snapshotted for rollback first.</p>
+        <p>Choose a HUSSHUSS JSON backup. It is fully validated before any data is changed; a local recovery point protects the records being replaced.</p>
         <label className="backup-file-label">
           <span>Backup file</span>
           <input
@@ -870,21 +853,21 @@ export function BackupRecovery({ onRestored }: { onRestored: () => void }) {
           </button>
           {validatedBundle && <button className="button-primary" type="button" disabled={busy || cloudSyncBusy} onClick={() => void performRestore()}>Replace local data</button>}
         </div>
+        {recoveryReadError && <p className="backup-error" role="alert">Could not read the local recovery point. Reopen this screen to try again.</p>}
         {restoreSafetyDate && (
           <div className="backup-safety-restore">
-            <p>Pre-restore snapshot saved {new Intl.DateTimeFormat('en', { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(restoreSafetyDate))}.</p>
+            <p>Local recovery point · {new Intl.DateTimeFormat('en', { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(restoreSafetyDate))}.</p>
             <button type="button" className="button-secondary" disabled={busy || cloudSyncBusy} onClick={() => void restorePrevious()}>
               Restore previous local state
             </button>
           </div>
         )}
-        {message && <p className="backup-message" role="status">{message}</p>}
-        {error && <p className="backup-error" role="alert">{error}</p>}
+
       </section>
 
       <section className="backup-note">
         <strong>Important</strong>
-        <span>These backups include workout history, unfinished workout state, EXTRAS session history and favourites, body measurements, and athletic assessments. They do not include unrelated browser data. Store exported files securely.</span>
+        <span>These backups include workout history, unfinished workout state, EXTRAS history and unfinished draft, readiness and recovery records, IsoTeFle and archived Jin Gu records, body measurements, and athletic assessments. They do not include unrelated browser data. Store exported files securely.</span>
       </section>
     </div>
   )

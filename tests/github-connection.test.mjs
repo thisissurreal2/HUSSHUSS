@@ -288,8 +288,8 @@ async function captureUnexpectedFailure(challenge, options = {}) {
   }
 }
 
-test('GitHub connection supports first-time and already-installed flows securely', async (context) => {
-  await context.test('first-time installation callback verifies before setting the session', async () => {
+test('GitHub connection handler verification with mocked GitHub', async (context) => {
+  await context.test('legacy callback handler verifies its input when tested independently of route availability', async () => {
     mockGitHub()
     const { state, cookie } = await createInstallState(env)
     const response = await onFirstInstallCallback({
@@ -526,7 +526,7 @@ test('GitHub connection supports first-time and already-installed flows securely
         stage: 'request_body_read',
         options: {
           modifyRequest: (request) => {
-            request.text = async () => { throw new TypeError('sensitive body read failure') }
+            Object.defineProperty(request, 'body', { get() { throw new TypeError('sensitive body read failure') } })
           },
         },
       },
@@ -770,7 +770,11 @@ test('GitHub encrypted backup routes preserve encryption and reject unsafe overw
       expectedRemote: { sha: null, revision: null, versionId: null },
     }))
     assert.equal(response.status, 409)
-    assert.equal((await response.json()).error, 'remote_conflict')
+    const conflict = await response.json()
+    assert.equal(conflict.error, 'remote_conflict')
+    assert.equal(conflict.remote.exists, true)
+    assert.equal(conflict.remote.sha, remoteBackupRecord.sha)
+    assert.equal(conflict.remote.revision, 1)
     assert.equal(remoteBackupRecord.revision, 1)
   })
 
@@ -820,7 +824,7 @@ test('GitHub encrypted backup routes preserve encryption and reject unsafe overw
     const [firstResponse, secondResponse] = await Promise.all([firstUpload, secondUpload])
     assert.equal(firstResponse.status, 200)
     assert.equal(secondResponse.status, 409)
-    assert.equal((await secondResponse.json()).error, 'remote_conflict')
+    assert.deepEqual(await secondResponse.json(), { error: 'remote_conflict', remote: null })
     assert.equal(remoteBackupRecord.revision, 2)
     assert.equal(JSON.parse(remoteBackupRecord.content).encryptedBackup, encryptedBackupText)
     assert.equal(successfulRemotePuts, 1)
@@ -902,4 +906,287 @@ test('GitHub encrypted backup routes preserve encryption and reject unsafe overw
       globalThis.fetch = savedFetch
     }
   })
+})
+
+test('paired browser can verify its installation and disconnect through the actual middleware', async (t) => {
+  const client = await vite.ssrLoadModule('/src/githubConnection.ts')
+  const pairing = await vite.ssrLoadModule('/src/pairing.ts')
+  const { onRequest } = await vite.ssrLoadModule('/functions/api/github/_middleware.ts')
+  const disconnect = await vite.ssrLoadModule('/functions/api/github/disconnect.ts')
+  const status = await vite.ssrLoadModule('/functions/api/github/status.ts')
+  const testEnv = { ...env, PAIRING_SECRET: 'synthetic-browser-pairing'.repeat(2) }
+  const values = new Map()
+  t.mock.method(globalThis, 'fetch', globalThis.fetch)
+  const previousWindow = globalThis.window
+  globalThis.window = { localStorage: {
+    getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value), removeItem: key => values.delete(key),
+  } }
+  t.after(() => {
+    if (previousWindow === undefined) delete globalThis.window
+    else globalThis.window = previousWindow
+  })
+  mockGitHub()
+  const gitHubFixture = globalThis.fetch
+  const cookies = new Map()
+  const dispatched = []
+  globalThis.fetch = async (path, init) => {
+    if (String(path).startsWith('https://api.github.com/')) return gitHubFixture(path, init)
+    assert.ok(path.startsWith('/api/github/'))
+    assert.equal(init.credentials, 'same-origin')
+    assert.equal(init.redirect, 'error')
+    const headers = new Headers(init.headers)
+    headers.set('Cookie', [...cookies.values()].join('; '))
+    if (init.method === 'POST') headers.set('Origin', appOrigin)
+    const request = new Request(new URL(path, appOrigin), { ...init, headers })
+    const ctx = { request, env: testEnv }
+    const response = await onRequest({ ...ctx, next: () => {
+      dispatched.push([init.method, path])
+      if (path.endsWith('/disconnect')) return disconnect.onRequestPost(ctx)
+      if (path.endsWith('/status')) return status.onRequestGet(ctx)
+      assert.equal(path, '/api/github/connect-existing')
+      return init.method === 'POST' ? onExistingConnectionPost(ctx) : onExistingConnectionGet(ctx)
+    } })
+    for (const cookie of response.headers.getSetCookie()) {
+      const pair = cookie.split(';')[0], name = pair.split('=')[0]
+      if (cookie.includes('Max-Age=0')) cookies.delete(name)
+      else cookies.set(name, pair)
+    }
+    return response
+  }
+  assert.equal((await client.requestGitHubStatus()).kind, 'pairing-required')
+  pairing.savePairingSecret(testEnv.PAIRING_SECRET)
+  assert.equal((await client.requestGitHubStatus()).kind, 'not-connected')
+  const challenge = await client.prepareInstallation()
+  assert.equal((await client.verifyInstallation(challenge, installationId)).kind, 'connected')
+  assert.equal((await client.requestGitHubStatus()).kind, 'connected')
+  const callsBeforeDisconnect = dispatched.length
+  for (const invalid of ['', 'incorrect-synthetic-pairing']) {
+    pairing.savePairingSecret(invalid)
+    await assert.rejects(client.disconnectDevice, e => e.needsPairing && /pairing secret again/.test(e.message))
+    assert.equal(dispatched.length, callsBeforeDisconnect)
+    assert.ok(cookies.has('__Host-husshuss_github'))
+  }
+  pairing.savePairingSecret(testEnv.PAIRING_SECRET)
+  await client.disconnectDevice()
+  assert.deepEqual(dispatched.at(-1), ['POST', '/api/github/disconnect'])
+  assert.equal(cookies.has('__Host-husshuss_github'), false)
+  assert.equal((await client.requestGitHubStatus()).kind, 'not-connected')
+  assert.equal(successfulRemotePuts, 0)
+})
+
+test('redirect installation and callback routes stay unavailable', async () => {
+  const { onRequest } = await vite.ssrLoadModule('/functions/api/github/_middleware.ts')
+  for (const path of ['connect', 'callback']) {
+    const response = await onRequest({ request: new Request(appOrigin + '/api/github/' + path), env: {}, next: () => assert.fail('Disabled route was dispatched') })
+    assert.equal(response.status, 404)
+  }
+})
+
+test('connection failures give actionable messages and cannot acknowledge disconnect or verify setup', async (t) => {
+  const client = await vite.ssrLoadModule('/src/githubConnection.ts')
+  const mock = t.mock.method(globalThis, 'fetch')
+  for (const [response, pattern] of [
+    [new Response('fixture-only diagnostic', { status: 404 }), /unavailable here/],
+    [Response.json({ error: 'fixture-only diagnostic' }, { status: 503 }), /Check status/],
+    [Response.json({ disconnected: false }), /not confirmed/],
+    [new Response('<html>fixture-only diagnostic</html>'), /unreadable response/],
+  ]) {
+    mock.mock.mockImplementation(async () => response.clone())
+    await assert.rejects(client.disconnectDevice, err => pattern.test(err.message) && !err.message.includes('fixture-only'))
+  }
+  mock.mock.mockImplementation(async () => Response.json({ configured: true, state: '' }))
+  await assert.rejects(client.prepareInstallation, /Could not start secure verification/)
+  mock.mock.mockImplementation(async () => Response.json({ error: 'invalid_state' }, { status: 403 }))
+  await assert.rejects(client.verifyInstallation('fixture', '1'), /Verification expired/)
+  mock.mock.mockImplementation(async () => { throw new TypeError('fixture-only diagnostic') })
+  await assert.rejects(client.disconnectDevice, /could not be reached/)
+})
+
+test('failed backup transfers and invalid success receipts never resolve as a completed transfer', async (t) => {
+  const mock = t.mock.method(globalThis, 'fetch')
+  const expected = { sha: null, revision: null, versionId: null }
+  for (const response of [
+    Response.json({ error: 'verification_unavailable' }, { status: 502 }),
+    Response.json({ uploaded: true }),
+    new Response('<html>unavailable</html>'),
+  ]) {
+    mock.mock.mockImplementation(async () => response.clone())
+    await assert.rejects(clientSync.uploadEncryptedBackup(encryptedBackupText, expected), clientSync.RemoteSyncError)
+    await assert.rejects(clientSync.downloadRemoteBackup(), clientSync.RemoteSyncError)
+  }
+})
+
+
+test('browser preserves typed conflicts from the real upload route, including unknown or absent remote status', async () => {
+  const savedFetch = globalThis.fetch
+  try {
+    const baseline = remoteBackupFile()
+    const expected = { sha: baseline.sha, revision: 1, versionId: '00000000-0000-4000-8000-000000000001' }
+    const empty = { sha: null, revision: null, versionId: null }
+    for (const fixture of [
+      { options: { initialRemoteBackup: baseline }, expected: empty, status: true },
+      { options: {}, expected, status: false },
+    ]) {
+      mockGitHub(fixture.options)
+      const cookie = await establishSessionCookie()
+      const response = await onSyncUploadPost(syncContext('/api/github/sync/upload', 'POST', cookie, { backup: encryptedBackupText, expectedRemote: fixture.expected }))
+      assert.equal(response.status, 409)
+      globalThis.fetch = async () => response.clone()
+      await assert.rejects(clientSync.uploadEncryptedBackup(encryptedBackupText, fixture.expected), error =>
+        error instanceof clientSync.RemoteSyncError && error.code === 'remote_conflict' && error.remote?.exists === fixture.status)
+      assert.equal(successfulRemotePuts, 0)
+    }
+    globalThis.fetch = async () => Response.json({ error: 'remote_conflict', remote: null }, { status: 409 })
+    await assert.rejects(clientSync.uploadEncryptedBackup(encryptedBackupText, expected), error =>
+      error instanceof clientSync.RemoteSyncError && error.code === 'remote_conflict' && error.remote === null)
+  } finally {
+    globalThis.fetch = savedFetch
+  }
+})
+
+
+test('bounded UTF-8 bodies count bytes, reject malformed encoding and cancel over-limit streams', async () => {
+  const { readBoundedUtf8, BodyTooLargeError, InvalidBodyEncodingError } = await vite.ssrLoadModule('/functions/_shared/boundedBody.ts')
+  const { MAX_BACKUP_FILE_BYTES, utf8SizeWithin } = await vite.ssrLoadModule('/src/backupLimits.ts')
+  const local = await vite.ssrLoadModule('/src/backupStorage.ts')
+  assert.equal(MAX_BACKUP_FILE_BYTES, 50_000_000)
+  assert.equal(local.MAX_BACKUP_FILE_BYTES, MAX_BACKUP_FILE_BYTES)
+  assert.equal(utf8SizeWithin('a\u00e9\ud83d\ude00', 7), 7)
+  assert.ok(utf8SizeWithin('a\u00e9\ud83d\ude00', 6) > 6)
+  const encoded = new TextEncoder().encode('a\u00e9\ud83d\ude00')
+  const split = new Response(new ReadableStream({ start(controller) {
+    for (const byte of encoded) controller.enqueue(Uint8Array.of(byte))
+    controller.close()
+  } }))
+  assert.equal(await readBoundedUtf8(split, 7), 'a\u00e9\ud83d\ude00')
+  let cancelled = false
+  const oversized = new Response(new ReadableStream({
+    pull(controller) { controller.enqueue(Uint8Array.of(65, 66)) },
+    cancel() { cancelled = true },
+  }), { headers: { 'Content-Length': '1' } })
+  await assert.rejects(readBoundedUtf8(oversized, 3), BodyTooLargeError)
+  assert.equal(cancelled, true)
+  await assert.rejects(readBoundedUtf8(new Response(Uint8Array.of(0xc3)), 1), InvalidBodyEncodingError)
+  await assert.rejects(readBoundedUtf8(new Response('a', { headers: { 'Content-Length': '4' } }), 3), BodyTooLargeError)
+})
+
+test('oversized and malformed cloud uploads leave the remote backup unchanged', async () => {
+  const { MAX_BACKUP_FILE_BYTES } = await vite.ssrLoadModule('/src/backupLimits.ts')
+  const baseline = remoteBackupFile()
+  mockGitHub({ initialRemoteBackup: baseline })
+  const cookie = await establishSessionCookie()
+  const headers = { Cookie: cookie, Origin: appOrigin, 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'same-origin' }
+  const requestFor = (body, extraHeaders = {}) => ({ env, request: new Request(`${appOrigin}/api/github/sync/upload`, {
+    method: 'POST', headers: { ...headers, ...extraHeaders }, body, duplex: 'half',
+  }) })
+  const expectedRemote = { sha: null, revision: null, versionId: null }
+  const tooLarge = 'a'.repeat(MAX_BACKUP_FILE_BYTES + 1)
+  let cancelled = false
+  const chunk = new Uint8Array(1024 * 1024).fill(65)
+  const streamed = new ReadableStream({ pull(controller) { controller.enqueue(chunk) }, cancel() { cancelled = true } })
+  for (const [context, status] of [
+    [requestFor('{}', { 'Content-Length': String(MAX_BACKUP_FILE_BYTES + 16_385) }), 413],
+    [requestFor(streamed), 413],
+    [requestFor(JSON.stringify({ backup: tooLarge, expectedRemote })), 413],
+    [requestFor(Uint8Array.of(0xc3)), 400],
+  ]) {
+    fetchCalls = []
+    const response = await onSyncUploadPost(context)
+    assert.equal(response.status, status)
+    assert.equal((await response.json()).error, status === 413 ? 'payload_too_large' : 'invalid_request')
+    assert.equal(fetchCalls.some(({ init }) => init.method === 'PUT'), false)
+    assert.deepEqual(remoteBackupRecord, baseline)
+  }
+  assert.equal(cancelled, true)
+  fetchCalls = []
+  await assert.rejects(clientSync.uploadEncryptedBackup(tooLarge, expectedRemote), error => error instanceof clientSync.RemoteSyncError && error.code === 'payload_too_large')
+  assert.equal(fetchCalls.length, 0)
+})
+
+
+test('session validation rejects expired, duplicated, tampered and rotated-key cookies before provider access', async (t) => {
+  const { getSession, createSessionCookie } = await vite.ssrLoadModule('/functions/_shared/github.ts')
+  const installation = { installationId, account: 'thisissurreal2', repository: repositoryName }
+  const initialTime = Date.now()
+  t.mock.method(Date, 'now', () => initialTime)
+  const setCookie = await createSessionCookie(env, installation)
+  assert.match(setCookie, /; Max-Age=600; HttpOnly; Secure; SameSite=Strict$/)
+  const cookie = setCookie.split(';')[0]
+  const makeRequest = value => new Request(`${appOrigin}/api/github/sync/metadata`, { headers: { Cookie: value } })
+  assert.equal((await getSession(makeRequest(cookie), env)).installationId, installationId)
+  mockGitHub()
+  for (const value of [cookie + '; ' + cookie, cookie + 'x', '__Host-husshuss_github=' + 'a'.repeat(4097)]) {
+    const response = await onSyncMetadataGet({ request: makeRequest(value), env })
+    assert.equal(response.status, 401)
+  }
+  assert.equal(await getSession(makeRequest(cookie), { ...env, SESSION_SIGNING_KEY: 'b'.repeat(64) }), null)
+  Date.now.mock.mockImplementation(() => initialTime + 600_000)
+  assert.equal((await onSyncMetadataGet({ request: makeRequest(cookie), env })).status, 401)
+  assert.equal(fetchCalls.length, 0)
+})
+
+test('connection setup rejects oversized, malformed and ambiguous state inputs without GitHub access', async () => {
+  mockGitHub()
+  const challenge = await beginExistingConnection()
+  let cancelled = false
+  const oversized = new ReadableStream({
+    pull(controller) { controller.enqueue(new Uint8Array(1024).fill(65)) },
+    cancel() { cancelled = true },
+  })
+  const headers = { Origin: appOrigin, 'Content-Type': 'application/json', Cookie: challenge.cookie }
+  for (const body of [oversized, Uint8Array.of(0xc3), 'é'.repeat(1025)]) {
+    const request = new Request(`${appOrigin}/api/github/connect-existing`, { method: 'POST', headers, body, duplex: 'half' })
+    const response = await onExistingConnectionPost({ request, env })
+    assert.equal(response.status, 400)
+    assert.equal((await response.json()).error, 'invalid_request')
+    assert.equal(response.headers.has('Set-Cookie'), false)
+  }
+  assert.equal(cancelled, true)
+  assert.equal((await submitExistingConnection({ ...challenge, cookie: `${challenge.cookie}; ${challenge.cookie}` })).status, 403)
+  assert.equal(fetchCalls.length, 0)
+})
+
+test('disconnect rejects alternate request origins without clearing cookies', async () => {
+  const { onRequestPost } = await vite.ssrLoadModule('/functions/api/github/disconnect.ts')
+  const request = new Request('https://preview.example.invalid/api/github/disconnect', {
+    method: 'POST', headers: { Origin: appOrigin, 'Content-Type': 'application/json' }, body: '{}',
+  })
+  const rejected = await onRequestPost({ request, env })
+  assert.equal(rejected.status, 503)
+  assert.equal(rejected.headers.has('Set-Cookie'), false)
+  const accepted = await onRequestPost({ request: new Request(`${appOrigin}/api/github/disconnect`, {
+    method: 'POST', headers: { Origin: appOrigin, 'Content-Type': 'application/json' }, body: '{}',
+  }), env })
+  assert.equal(accepted.status, 200)
+  assert.equal(accepted.headers.getSetCookie().filter(value => value.includes('Max-Age=0')).length, 2)
+})
+
+
+test('GitHub success and error response streams stop at their respective resource limits', async () => {
+  for (const status of [200, 500]) {
+    mockGitHub()
+    const cookie = await establishSessionCookie()
+    const upstream = globalThis.fetch
+    let cancelled = false
+    const chunk = new Uint8Array(16 * 1024).fill(65)
+    let produced = 0
+    globalThis.fetch = async (input, init) => {
+      if (new URL(String(input)).pathname.endsWith('/contents/husshuss/encrypted-backup-v1.json')) {
+        return new Response(new ReadableStream({
+          pull(controller) { produced += chunk.length; controller.enqueue(chunk) },
+          cancel() { cancelled = true },
+        }), { status })
+      }
+      return upstream(input, init)
+    }
+    try {
+      const response = await onSyncMetadataGet(syncContext('/api/github/sync/metadata', 'GET', cookie))
+      assert.equal(response.status, 502)
+      assert.equal(cancelled, true)
+      const limit = status === 200 ? 2 * 1024 * 1024 : 64 * 1024
+      assert.ok(produced > limit && produced <= limit + 2 * chunk.length)
+    } finally {
+      globalThis.fetch = upstream
+    }
+  }
 })

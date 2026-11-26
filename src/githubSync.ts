@@ -1,3 +1,4 @@
+import { MAX_BACKUP_FILE_BYTES, utf8SizeWithin } from './backupLimits'
 import { forgetPairingSecret, pairingHeaders } from './pairing'
 import { withConnectionTimeout } from './connectionRequest'
 
@@ -38,7 +39,8 @@ export class RemoteSyncError extends Error {
   readonly remote: RemoteBackupStatus | null
 
   constructor(code: string, remote: RemoteBackupStatus | null = null) {
-    super(code === 'remote_conflict'
+    super(code === 'payload_too_large' ? 'The encrypted backup exceeds the 50 MB upload limit.'
+      : code === 'remote_conflict'
       ? 'Another device has updated the remote backup.'
       : 'The remote backup operation could not be completed.')
     this.name = 'RemoteSyncError'
@@ -101,7 +103,7 @@ async function requireSuccess<T>(path: string, init?: RequestInit): Promise<T> {
   if (response.status === 401 && isObject(value) && value.error === 'pairing_required') forgetPairingSecret()
   if (!response.ok) {
     if (response.status === 409 && isObject(value) && value.error === 'remote_conflict') {
-      throw new RemoteSyncError('remote_conflict', parseRemoteStatus(value.remote))
+      throw new RemoteSyncError('remote_conflict', value.remote === null ? null : parseRemoteStatus(value.remote))
     }
     const code = isObject(value) && typeof value.error === 'string' ? value.error : 'request_failed'
     throw new RemoteSyncError(code)
@@ -128,6 +130,9 @@ export async function uploadEncryptedBackup(
   backup: string,
   expectedRemote: ExpectedRemote,
 ): Promise<RemoteBackupInfo> {
+  if (utf8SizeWithin(backup, MAX_BACKUP_FILE_BYTES) > MAX_BACKUP_FILE_BYTES) {
+    throw new RemoteSyncError('payload_too_large')
+  }
   const value = await requireSuccess<unknown>('/api/github/sync/upload', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },

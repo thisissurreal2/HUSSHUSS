@@ -153,12 +153,27 @@ export function validateSubstitutionForExercise(sourceId: string, candidateId: s
     && getSubstitutionCandidates(sourceId, 'variation').some((candidate) => candidate.id === candidateId))
 }
 
+export function getSessionSubstitutionCandidates(
+  active: ActiveWorkout,
+  index: number,
+  reason: SubstitutionReason,
+  unavailable: Equipment[] = [],
+  preferredId?: string,
+): SubstitutionCandidate[] {
+  const slot = active.exercises[index]
+  if (!slot) return []
+  const occupied = new Set(active.exercises.map((exercise) => exercise.exerciseId))
+  return getSubstitutionCandidates(slot.substitution?.originalExerciseId ?? slot.exerciseId, reason, unavailable, preferredId)
+    .filter((candidate) => !occupied.has(candidate.id))
+}
+
 export function applySessionSubstitution(
   active: ActiveWorkout,
   index: number,
   candidateId: string,
   reason: SubstitutionReason,
   history: WorkoutRecord[],
+  unavailable: Equipment[] = [],
 ): ActiveWorkout {
   const currentTemplateExercise = active.template.exercises[index]
   const candidate = byId.get(candidateId)
@@ -168,6 +183,8 @@ export function applySessionSubstitution(
     throw new Error('That exercise is not a suitable replacement for this session.')
   }
   const originalExerciseId = currentState.substitution?.originalExerciseId ?? currentTemplateExercise.id
+  // The picker can be out of date by the time its selection is applied.
+  if (!getSessionSubstitutionCandidates(active, index, reason, unavailable).some((item) => item.id === candidateId)) return active
   const previous = history
     .filter((record) => record.exercises.some((exercise) => exercise.exerciseId === candidate.id && exercise.completed))
     .sort((a, b) => b.completedAt - a.completedAt)[0]

@@ -65,6 +65,34 @@ export function getExerciseMetricType(exerciseId: string, name: string, targetRe
   return 'reps'
 }
 
+export function formatRecordedSet(
+  set: Pick<RecordedSet, 'weightKg' | 'reps' | 'leftReps' | 'rightReps'>,
+  exercise: Pick<RecordedExercise, 'exerciseId' | 'name' | 'targetReps'>,
+): string {
+  const { exerciseId, name, targetReps } = exercise
+  const type = getExerciseMetricType(exerciseId, name, targetReps)
+  let unit = '(unit unspecified)'
+  if (type === 'timed' || type === 'per-side-time') unit = 'sec'
+  else if (type === 'distance') {
+    if (/\b(?:km|kilomet(?:er|re)s?)\b/i.test(targetReps)) unit = 'km'
+    else if (/\b(?:m|met(?:er|re)s?)\b/i.test(targetReps)) unit = 'm'
+  } else if (type === 'per-side' || /^\s*\d+(?:\s*[-–]\s*\d+)?\s*$/.test(targetReps) || /\b(?:reps?|repetitions?)\b/i.test(targetReps)) {
+    unit = 'reps'
+  }
+
+  const parts: string[] = []
+  if (set.weightKg !== null) parts.push(`${set.weightKg} kg${type === 'assisted' ? ' assist' : ''}`)
+  else if (type === 'assisted') parts.push('Assistance not logged')
+
+  if (set.leftReps != null || set.rightReps != null) {
+    parts.push(`L ${set.leftReps ?? '—'} / R ${set.rightReps ?? '—'} ${unit}`)
+  } else if (set.reps !== null) {
+    parts.push(`${set.reps} ${unit}`)
+    if (type === 'per-side' || type === 'per-side-time') parts.push('Sides not recorded')
+  }
+  return parts.join(' · ') || '—'
+}
+
 function comparablePerformances(history: WorkoutRecord[], exerciseId: string, targetSets: number, targetReps: string): ExercisePerformance[] {
   return getExercisePerformances(history, exerciseId).filter((performance) => (
     !performance.record.readinessAdjusted
@@ -407,4 +435,71 @@ export function formatKg(value: number): string {
 export function formatDate(timestamp: number): string {
   return new Intl.DateTimeFormat('en', { month: 'short', day: 'numeric', year: 'numeric' })
     .format(new Date(timestamp))
+}
+
+
+/** Presentation-only totals. Never reinterpret seconds/distance as repetitions. */
+export function getRecordedWork(exercise: RecordedExercise) {
+  const type = getExerciseMetricType(exercise.exerciseId, exercise.name, exercise.targetReps)
+  const repTarget = /^\s*\d+(?:\s*[-–]\s*\d+)?\s*(?:reps?|repetitions?)?\s*$/i.test(exercise.targetReps)
+  const unit = type === 'timed' || type === 'per-side-time' ? 'sec'
+    : type === 'distance' ? (/\b(?:km|kilomet(?:er|re)s?)\b/i.test(exercise.targetReps) ? 'km' : /\b(?:m|met(?:er|re)s?)\b/i.test(exercise.targetReps) ? 'm' : null)
+    : type === 'per-side' || repTarget ? 'reps' : null
+  let quantity = 0, volume = 0, loaded = false
+  const positive = (value: number | null | undefined): value is number => typeof value === 'number' && Number.isFinite(value) && value > 0
+  for (const set of exercise.sets) {
+    if (!set.completed || !unit) continue
+    // Explicit sides are added once. A legacy scalar cannot establish a left/right total.
+    const sides = type === 'per-side' || type === 'per-side-time'
+    const amount = sides ? (positive(set.leftReps) ? set.leftReps : 0) + (positive(set.rightReps) ? set.rightReps : 0)
+      : positive(set.reps) ? set.reps : 0
+    quantity += amount
+    if (unit === 'reps' && type !== 'assisted' && positive(set.weightKg) && amount > 0) {
+      volume += set.weightKg * amount
+      loaded = true
+    }
+  }
+  return { unit, quantity, volumeKg: loaded ? volume : null }
+}
+
+export function getRecordedVolume(history: WorkoutRecord[]): number {
+  return history.reduce((total, record) => total + record.exercises.reduce((sum, slot) => sum + (getRecordedWork(slot).volumeKg ?? 0), 0), 0)
+}
+
+export type ExerciseSessionSummary = ExercisePerformance & { slots: RecordedExercise[] }
+
+/** Analytics only: one summary per session using each actual slot exactly once.
+ * The existing progression/XP lookup remains unchanged to avoid retroactive awards.
+ */
+export function getExerciseSessionSummaries(history: WorkoutRecord[], exerciseId: string): ExerciseSessionSummary[] {
+  const historyOrder = new Map(history.map((record, index) => [record.id, index]))
+  return history.flatMap(record => {
+    const slots = record.exercises.filter(slot => slot.exerciseId === exerciseId)
+    if (!slots.length) return []
+    const sets = slots.flatMap(getCompletedSets)
+    const estimates = slots.flatMap(slot => {
+      const estimate = estimateOneRepMaxKg(getCompletedSets(slot), slot.targetReps, slot.exerciseId, slot.name)
+      return estimate === null ? [] : [estimate]
+    })
+    const volumes = slots.flatMap(slot => { const value = getRecordedWork(slot).volumeKg; return value === null ? [] : [value] })
+    const weights = slots.flatMap(slot => getExerciseMetricType(slot.exerciseId, slot.name, slot.targetReps) === 'assisted' ? []
+      : getCompletedSets(slot).flatMap(set => set.weightKg !== null && set.weightKg > 0 ? [set.weightKg] : []))
+    return [{record, exercise: slots[0], slots, sets, estimatedOneRepMaxKg: estimates.length ? Math.max(...estimates) : null,
+      volumeKg: volumes.length ? volumes.reduce((sum, value) => sum + value, 0) : null, topWeightKg: weights.length ? Math.max(...weights) : null}]
+  }).sort((a,b) => a.record.completedAt - b.record.completedAt || (historyOrder.get(b.record.id) ?? 0) - (historyOrder.get(a.record.id) ?? 0))
+}
+
+export function getAnalyticsPersonalRecords(history: WorkoutRecord[]): PersonalRecord[] {
+  const result: PersonalRecord[] = []
+  for (const id of new Set(history.flatMap(record => record.exercises.map(slot => slot.exerciseId)))) {
+    let best: number | null = null
+    for (const summary of getExerciseSessionSummaries(history, id)) {
+      const value = summary.estimatedOneRepMaxKg
+      if (value === null || (best !== null && value <= best)) continue
+      result.push({recordId: summary.record.id, exerciseId: id, exerciseName: summary.exercise.name, workoutName: summary.record.workoutName,
+        completedAt: summary.record.completedAt, estimatedOneRepMaxKg: value, firstBenchmark: best === null})
+      best = value
+    }
+  }
+  return result.sort((a,b) => b.completedAt - a.completedAt)
 }

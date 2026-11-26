@@ -12,6 +12,7 @@ import {
   verifyInstallation,
   type PagesContext,
 } from '../../_shared/github'
+import { BodyTooLargeError, InvalidBodyEncodingError, readBoundedUtf8 } from '../../_shared/boundedBody'
 
 function isSameOriginJsonPost(request: Request, origin: string): boolean {
   return request.headers.get('Origin') === origin
@@ -108,8 +109,15 @@ export async function onRequestPost({ request, env }: PagesContext): Promise<Res
     }
 
     stage = 'request_body_read'
-    const body = await request.text()
-    if (body.length > 2048) return jsonResponse({ error: 'invalid_request' }, 400)
+    let body: string
+    try {
+      body = await readBoundedUtf8(request, 2048)
+    } catch (error) {
+      if (error instanceof BodyTooLargeError || error instanceof InvalidBodyEncodingError) {
+        return jsonResponse({ error: 'invalid_request' }, 400)
+      }
+      throw error
+    }
 
     stage = 'request_body_parse'
     let payload: unknown

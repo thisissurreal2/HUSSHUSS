@@ -1,3 +1,11 @@
+import { AppNavigation, type Tab } from './AppNavigation'
+import { CalisthenicsJourney } from './CalisthenicsJourneyPage'
+import { appendSkillReview, upsertSkillBaseline } from './calisthenicsJourney'
+import { ViewPreferences } from './viewPreferences'
+import { cancelAlertAfterSavedEnd } from './workoutAlertLifecycle'
+import { useApplicationShell } from './useApplicationShell'
+import { changeSkillPracticeDraft, finishExtrasDraft, finishSkillPractice } from './workoutStorage'
+import { isExtrasDraft, type ExtrasDraft } from './extras'
 import { Fragment, useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { HistoryPage, WorkoutSession, type RestTimerProps } from './WorkoutFeatures'
 import { PerformanceDashboard } from './PerformanceDashboard'
@@ -15,10 +23,10 @@ import {
   cancelRestPush,
   enablePushNotifications,
   hasPushRegistration,
-  registerPushServiceWorker,
   scheduleRestPush,
 } from './pushNotifications'
 import { BackupRecovery } from './BackupRecovery'
+import { SnapshotConflict, type LocalRevisions } from './localDatabase'
 import { readMeasurementData } from './measurementStorage'
 import { readAthleticData } from './athleticStorage'
 import {
@@ -31,13 +39,13 @@ import {
   type ActiveWorkout,
   type AppData,
 } from './workoutStorage'
-import { getLowerBodyExercises, getScheduledWorkoutForDate, weeklyGymSchedule, workouts, type Workout, type WorkoutId } from './workouts'
+import { getScheduledWorkoutForDate, weeklyGymSchedule, workouts, type Workout, type WorkoutId } from './workouts'
 import { ExtrasPage } from './ExtrasPage'
 import { IsoTeFlePage } from './IsoTeFle'
 import { ReadinessPage } from './ReadinessView'
 import { getLocalDateKey, upsertReadinessCheckIn, type ReadinessCheckIn } from './readiness'
 import { ReadinessDecisionPanel } from './ReadinessActions'
-import { chooseWorkoutPlan, createRecoverySession, getTrainingRecommendation, type RecoveryActivity } from './readinessTraining'
+import { chooseWorkoutPlan, createRecoverySession, shouldScaleWorkout, type RecoveryActivity } from './readinessTraining'
 import {
   getExtraRecommendation,
   extraCategories,
@@ -61,16 +69,6 @@ type IconName =
   | 'target'
   | 'trend'
 
-const navigation: { id: Tab; label: string; icon: IconName }[] = [
-  { id: 'overview', label: 'Today', icon: 'grid' },
-  { id: 'rotation', label: 'Train', icon: 'activity' },
-  { id: 'isotefle', label: 'IsoTeFle', icon: 'target' },
-  { id: 'history', label: 'History', icon: 'clock' },
-  { id: 'progress', label: 'Progress', icon: 'trend' },
-  { id: 'body', label: 'Measurements', icon: 'body' },
-]
-
-type Tab = 'overview' | 'rotation' | 'isotefle' | 'history' | 'progress' | 'body' | 'extras'
 type ProgressView = 'dashboard' | 'strength' | 'muscle' | 'athletic' | 'insights' | 'backup' | 'readiness'
 
 function Icon({
@@ -112,14 +110,30 @@ function Icon({
 }
 
 function App() {
+  const { shell, online } = useApplicationShell()
   const [activeTab, setActiveTab] = useState<Tab>('overview')
+  const [progressPreferences] = useState(() => new Map<string, unknown>())
+  const noticeRef = useRef<HTMLDivElement>(null)
   const [progressView, setProgressView] = useState<ProgressView>('dashboard')
   const [data, setData] = useState<AppData>(createInitialData)
   const dataRef = useRef(data)
   const persistedDataRef = useRef(data)
   const pendingWorkoutWritesRef = useRef(0)
+  const revisions = useRef<LocalRevisions>({ workouts: -1, athletic: -1, measurements: -1 })
+  const workoutWriteTail = useRef<Promise<number> | null>(null)
+  const conflictRef = useRef(false)
+  const reloadConfirmed = useRef(false)
+  const [conflict, setConflict] = useState(false)
+  const [countdown, setCountdown] = useState<{ deadline: number; seconds: number } | null>(null)
+  const remainingSeconds = countdown && countdown.deadline === data.timerDeadline
+    ? countdown.seconds : data.timerRemainingSeconds
   const [storageError, setStorageError] = useState<string | null>(null)
+  const [endedAlertError, setEndedAlertError] = useState<string | null>(null)
   const [completedWorkout, setCompletedWorkout] = useState<WorkoutRecord | null>(null)
+  const completionHeading = useRef<HTMLHeadingElement>(null)
+  useEffect(() => {
+    if (completedWorkout) completionHeading.current?.focus()
+  }, [completedWorkout])
   const [extraLaunchCategory, setExtraLaunchCategory] = useState<ExtraCategoryId | null>(null)
   const [dataReady, setDataReady] = useState(false)
   const [workoutWriteAvailable, setWorkoutWriteAvailable] = useState(false)
@@ -158,6 +172,24 @@ function App() {
       : 'Good evening.'
 
   useEffect(() => {
+    const pause = () => {
+      conflictRef.current = true
+      setConflict(true)
+    }
+    window.addEventListener('husshuss:snapshot-conflict', pause)
+    return () => window.removeEventListener('husshuss:snapshot-conflict', pause)
+  }, [])
+
+  useEffect(() => {
+    if (!conflict) return
+    const warnBeforeLeaving = (event: BeforeUnloadEvent) => {
+      if (!reloadConfirmed.current) event.preventDefault()
+    }
+    window.addEventListener('beforeunload', warnBeforeLeaving)
+    return () => window.removeEventListener('beforeunload', warnBeforeLeaving)
+  }, [conflict])
+
+  useEffect(() => {
     let active = true
 
     void Promise.all([
@@ -170,6 +202,7 @@ function App() {
 
         dataRef.current = workoutsResult.data
         persistedDataRef.current = workoutsResult.data
+        revisions.current = { workouts: workoutsResult.revision, measurements: measurementsResult.revision, athletic: athleticResult.revision }
         setData(workoutsResult.data)
         setWorkoutWriteAvailable(workoutsResult.usable)
 
@@ -200,36 +233,42 @@ function App() {
   }, [])
 
   useEffect(() => {
-    void registerPushServiceWorker().catch((error: unknown) => {
-      setTimerNotice(
-        error instanceof Error
-          ? error.message
-          : 'Background notification setup is unavailable.',
-      )
-    })
-  }, [])
+    if (conflict || storageError) {
+      noticeRef.current?.focus()
+      noticeRef.current?.scrollIntoView({ block: 'start', behavior: 'instant' })
+    }
+  }, [conflict, storageError])
 
-  const updateData = useCallback((change: (current: AppData) => AppData) => {
-    if (!dataReady || !workoutWriteAvailable) return Promise.resolve(false)
+  const updateData = useCallback((change: (current: AppData) => AppData, displayAfterSave = false) => {
+    if (conflictRef.current || !dataReady || !workoutWriteAvailable) return Promise.resolve(false)
 
     const current = dataRef.current
     const next = change(current)
 
-    if (next === current) return Promise.resolve(true)
+    if (next === current) return workoutWriteTail.current
+      ? workoutWriteTail.current.then(() => true, () => false)
+      : Promise.resolve(true)
 
     dataRef.current = next
-    setData(next)
+    if (!displayAfterSave) setData(next)
     pendingWorkoutWritesRef.current += 1
 
-    return writeAppData(next)
-      .then(() => {
+    // A queued draft depends on its parent's actual commit, never a predicted revision.
+    const base = workoutWriteTail.current ?? Promise.resolve(revisions.current.workouts)
+    const write = base.then(expected => writeAppData(next, expected))
+    workoutWriteTail.current = write
+    return write
+      .then(revision => {
+        revisions.current.workouts = revision
         persistedDataRef.current = next
+        if (displayAfterSave && dataRef.current === next) setData(next)
         setStorageError((error) =>
           error?.startsWith('Workout data could not be saved') ? null : error,
         )
         return true
       })
       .catch((error: unknown) => {
+        if (error instanceof SnapshotConflict) return false
         setStorageError(
           `Workout data could not be saved to IndexedDB: ${
             error instanceof Error ? error.message : 'unknown error'
@@ -240,7 +279,8 @@ function App() {
       })
       .finally(() => {
         pendingWorkoutWritesRef.current -= 1
-        if (pendingWorkoutWritesRef.current === 0 && dataRef.current !== persistedDataRef.current) {
+        if (pendingWorkoutWritesRef.current === 0) workoutWriteTail.current = null
+        if (!conflictRef.current && pendingWorkoutWritesRef.current === 0 && dataRef.current !== persistedDataRef.current) {
           dataRef.current = persistedDataRef.current
           setData(persistedDataRef.current)
         }
@@ -264,7 +304,7 @@ function App() {
     if (!scheduledWorkout) return
     const nextWorkoutId: WorkoutId = scheduledWorkout.id
     const todayCheckIn = current.readiness?.find((entry) => entry.date === getLocalDateKey())
-    const shouldScale = applyScaleBack && getTrainingRecommendation(todayCheckIn).category === 'caution'
+    const shouldScale = shouldScaleWorkout(todayCheckIn, applyScaleBack)
     const workoutTemplate = shouldScale ? chooseWorkoutPlan(scheduledWorkout, true) : undefined
 
     updateData((latest) => ({
@@ -293,7 +333,7 @@ function App() {
     return updateData((current) => ({
       ...current,
       recoverySessions: [session, ...(current.recoverySessions ?? [])],
-    }))
+    }), true)
   }
 
   function updateCurrentWorkout(
@@ -304,6 +344,11 @@ function App() {
         ? { ...current, currentWorkout: change(current.currentWorkout) }
         : current,
     )
+  }
+
+  async function cancelEndedAlert() {
+    await cancelRestPush()
+    setEndedAlertError(null)
   }
 
   function cancelWorkout(selectRecovery = false) {
@@ -323,7 +368,7 @@ function App() {
       return
     }
 
-    updateData((latest) =>
+    void cancelAlertAfterSavedEnd(updateData((latest) =>
       latest.currentWorkout?.id !== current.id
         ? latest
         : {
@@ -334,7 +379,8 @@ function App() {
             timerDeadline: null,
             timerRemainingSeconds: latest.restDurationSeconds,
           },
-    )
+      true,
+    ), cancelEndedAlert, setEndedAlertError)
   }
 
   async function finishWorkout() {
@@ -368,12 +414,7 @@ function App() {
         timerRemainingSeconds: previous.restDurationSeconds,
       }
 
-      await writeAppData(next)
-
-      dataRef.current = next
-      persistedDataRef.current = next
-      setData(next)
-      setStorageError(null)
+      if (!await cancelAlertAfterSavedEnd(updateData(() => next, true), cancelEndedAlert, setEndedAlertError)) return
       setCompletedWorkout(record)
 
       void playSound(
@@ -399,38 +440,26 @@ function App() {
     }
   }
 
-  async function saveExtraSession(session: ExtraSessionRecord) {
-    const current = dataRef.current
+  async function saveExtrasDraft(draft: ExtrasDraft | null, expectedId: string | null) {
+    if (draft && !isExtrasDraft(draft)) throw new Error('This Extras draft is invalid.')
+    const saved = await updateData(current => {
+      if ((current.extrasDraft?.session.id ?? null) !== expectedId) throw new Error('The saved Extras session changed. Reload before continuing.')
+      return { ...current, extrasDraft: draft }
+    }, true)
+    if (!saved) throw new Error('Extras could not be saved. Your last saved draft is preserved. If another window saved newer data, reload before continuing.')
+  }
 
-    if (
-      (current.extrasSessions ?? []).some((item) => item.id === session.id)
-    ) {
-      return
-    }
-
-    const next = {
-      ...current,
-      extrasSessions: [...(current.extrasSessions ?? []), session],
-    }
-
-    await writeAppData(next)
-
-    dataRef.current = next
-    persistedDataRef.current = next
-    setData(next)
-    setStorageError(null)
-
+  async function saveExtraSession(id: string) {
+    if (!await updateData(current => finishExtrasDraft(current, id), true)) throw new Error('Extras could not be completed. Your saved draft is preserved. If another window saved newer data, reload before continuing.')
     void playSound('finish')
   }
 
-  function selectRestDuration(seconds: number) {
-    void cancelRestPush().catch(() => undefined)
-
+  async function selectRestDuration(seconds: number) {
     const safeSeconds = Math.max(15, Math.min(600, Math.round(seconds)))
 
     timerWarningRef.current = null
 
-    updateData((current) => ({
+    const saved = await updateData((current) => ({
       ...current,
       restDurationSeconds: safeSeconds,
       timerRemainingSeconds: safeSeconds,
@@ -438,10 +467,13 @@ function App() {
       timerRunning: false,
     }))
 
-    setTimerNotice(null)
+    if (saved) {
+      void cancelRestPush().catch(() => undefined)
+      setTimerNotice(null)
+    }
   }
 
-  function adjustRestTimer(deltaSeconds: number) {
+  async function adjustRestTimer(deltaSeconds: number) {
     const current = dataRef.current
 
     const remaining =
@@ -464,13 +496,14 @@ function App() {
 
     timerWarningRef.current = null
 
-    updateData((latest) => ({
+    const saved = await updateData((latest) => ({
       ...latest,
       timerRemainingSeconds: nextRemaining,
       timerDeadline: nextDeadline,
       timerRunning: latest.timerRunning && nextRemaining > 0,
     }))
 
+    if (!saved) return
     if (nextDeadline !== null) {
       void scheduleRestPush(nextDeadline).catch((error: unknown) => {
         setPushConfigured(false)
@@ -485,20 +518,21 @@ function App() {
     }
   }
 
-  function skipRestTimer() {
-    void cancelRestPush().catch(() => undefined)
-
+  async function skipRestTimer() {
     completedTimerRef.current = null
     timerWarningRef.current = null
 
-    updateData((current) => ({
+    const saved = await updateData((current) => ({
       ...current,
       timerRemainingSeconds: 0,
       timerDeadline: null,
       timerRunning: false,
     }))
 
-    setTimerNotice('Rest skipped. Continue when you’re ready.')
+    if (saved) {
+      void cancelRestPush().catch(() => undefined)
+      setTimerNotice('Rest skipped. Continue when you’re ready.')
+    }
   }
 
   function updateTimerPreference(
@@ -511,7 +545,7 @@ function App() {
     }))
   }
 
-  function startRestTimer(restartFullDuration = false) {
+  async function startRestTimer(restartFullDuration = false) {
     const current = dataRef.current
 
     const remaining = restartFullDuration
@@ -519,17 +553,20 @@ function App() {
       : current.timerRemainingSeconds || current.restDurationSeconds
 
     const deadline = Date.now() + remaining * 1000
+    // Unlock audio in the user gesture. Alert scheduling still waits for the commit.
+    const audioReady = isSoundEnabled() ? unlockSound() : null
 
     completedTimerRef.current = null
     timerWarningRef.current = null
 
-    updateData((latest) => ({
+    const saved = await updateData((latest) => ({
       ...latest,
       timerRemainingSeconds: remaining,
       timerDeadline: deadline,
       timerRunning: true,
     }))
 
+    if (!saved) return
     setTimerNotice(null)
 
     if (pushConfigured) {
@@ -543,8 +580,8 @@ function App() {
       })
     }
 
-    if (isSoundEnabled()) {
-      void unlockSound().then((unlocked) => {
+    if (audioReady) {
+      void audioReady.then((unlocked) => {
         if (!unlocked && isSoundEnabled()) {
           setTimerNotice(
             'The timer is running. Browser sound is unavailable; keep the timer visible for its on-screen alert.',
@@ -554,9 +591,7 @@ function App() {
     }
   }
 
-  function pauseRestTimer() {
-    void cancelRestPush().catch(() => undefined)
-
+  async function pauseRestTimer() {
     const current = dataRef.current
 
     const remaining =
@@ -567,26 +602,26 @@ function App() {
             Math.ceil((current.timerDeadline - Date.now()) / 1000),
           )
 
-    updateData((latest) => ({
+    const saved = await updateData((latest) => ({
       ...latest,
       timerRemainingSeconds: remaining,
       timerDeadline: null,
       timerRunning: false,
     }))
+    if (saved) void cancelRestPush().catch(() => undefined)
   }
 
-  function resetRestTimer() {
-    void cancelRestPush().catch(() => undefined)
-
+  async function resetRestTimer() {
     completedTimerRef.current = null
     timerWarningRef.current = null
 
-    updateData((current) => ({
+    const saved = await updateData((current) => ({
       ...current,
       timerRemainingSeconds: current.restDurationSeconds,
       timerDeadline: null,
       timerRunning: false,
     }))
+    if (saved) void cancelRestPush().catch(() => undefined)
 
     setTimerNotice(null)
   }
@@ -608,7 +643,8 @@ function App() {
     ) {
       try {
         if ('serviceWorker' in navigator) {
-          const registration = await navigator.serviceWorker.ready
+          const registration = await navigator.serviceWorker.getRegistration()
+          if (!registration?.active) throw new Error('Notification worker is unavailable.')
 
           await registration.showNotification('REST COMPLETE', {
             body: 'Your rest is over. Time for the next set.',
@@ -671,14 +707,14 @@ function App() {
   }
 
   useEffect(() => {
-    if (!data.timerRunning || data.timerDeadline === null) return
+    if (conflict || !data.timerRunning || data.timerDeadline === null) return
 
     const deadline = data.timerDeadline
 
     const updateRemaining = () => {
       const current = dataRef.current
 
-      if (!current.timerRunning || current.timerDeadline !== deadline) {
+      if (conflictRef.current || !current.timerRunning || current.timerDeadline !== deadline) {
         return
       }
 
@@ -688,7 +724,9 @@ function App() {
       )
 
       if (remaining === 0) {
-        updateData((latest) =>
+        if (completedTimerRef.current === deadline) return
+        completedTimerRef.current = deadline
+        void updateData((latest) =>
           latest.timerDeadline !== deadline
             ? latest
             : {
@@ -697,22 +735,15 @@ function App() {
                 timerDeadline: null,
                 timerRemainingSeconds: 0,
               },
-        )
-
-        if (completedTimerRef.current !== deadline) {
-          completedTimerRef.current = deadline
+        ).then(saved => {
+          if (!saved) return
           void cancelRestPush().catch(() => undefined)
           void alertRestTimerFinished()
-        }
-      } else if (remaining !== current.timerRemainingSeconds) {
-        updateData((latest) =>
-          latest.timerDeadline !== deadline
-            ? latest
-            : {
-                ...latest,
-                timerRemainingSeconds: remaining,
-              },
-        )
+        })
+      } else {
+        // The persisted deadline is authoritative across reloads. Ticks are display only.
+        setCountdown(previous => previous?.seconds === remaining && previous.deadline === deadline
+          ? previous : { deadline, seconds: remaining })
 
         if (
           current.timerCountdownWarnings &&
@@ -743,6 +774,7 @@ function App() {
 
     return () => window.clearInterval(intervalId)
   }, [
+    conflict,
     data.timerDeadline,
     data.timerRunning,
     pushConfigured,
@@ -762,6 +794,7 @@ function App() {
       setExtraLaunchCategory(null)
     }
 
+    setCompletedWorkout(null)
     setActiveTab(tab)
   }
 
@@ -777,12 +810,46 @@ function App() {
 
   return (
     <div className="app-shell min-h-screen">
+      {(!online || shell === 'waiting') && (
+        <div className="storage-alert" role="status">
+          {!online && <span>Offline. Your local records remain available. Remote backup requires a connection.</span>}
+          {shell === 'waiting' && <span>An update is ready. After saving your work, close all HUSHHUSS windows and reopen the app to apply it.</span>}
+        </div>
+      )}
+      {conflict ? (
+        <div ref={noticeRef} tabIndex={-1} className="storage-alert snapshot-conflict" role="alert">
+          <strong>Newer local data exists</strong>
+          <span>Saving is paused in this window. Your last change was not saved. Review and copy any unsaved entries before reloading the latest records.</span>
+          <button onClick={() => {
+            if (window.confirm('Discard unsaved changes in this window and reload the latest saved records?')) {
+              reloadConfirmed.current = true
+              window.location.reload()
+            }
+          }}>Reload latest records</button>
+        </div>
+      ) : storageError && (
+        <div ref={noticeRef} tabIndex={-1} className="storage-alert" role="alert">
+          <strong>Local data notice</strong>
+          <span>{storageError}</span>
+          <p>Saved records remain available. Review any unsaved entries before leaving this page.</p>
+        </div>
+      )}
+      {!conflict && endedAlertError && (
+        <div className="storage-alert ended-alert-notice" role="status">
+          <strong>Background alert notice</strong>
+          <span>{endedAlertError}</span>
+          <p>Check the current in-app timer before acting on a background alert.</p>
+        </div>
+      )}
+      <a className="skip-to-content" href="#app-main">Skip to main content</a>
+      <fieldset disabled={conflict} style={{ display: 'contents' }}>
       <aside className="sidebar">
         <a
           className="brand"
           href="#overview"
           onClick={(event) => {
             event.preventDefault()
+            if (conflictRef.current) return
             goToTab('overview')
           }}
           aria-label="HUSHHUSS home"
@@ -793,22 +860,7 @@ function App() {
 
         <div className="sidebar-label">YOUR SPACE</div>
 
-        <nav className="side-nav" aria-label="Main navigation">
-          {navigation.map((item) => (
-            <button
-              className={`nav-link ${activeTab === item.id ? 'selected' : ''}`}
-              key={item.id}
-              onClick={() => goToTab(item.id)}
-              aria-current={activeTab === item.id ? 'page' : undefined}
-            >
-              <Icon name={item.icon} size={19} />
-              <span>{item.label}</span>
-              {item.id === 'rotation' && (
-                <span className="nav-count">03</span>
-              )}
-            </button>
-          ))}
-        </nav>
+        <AppNavigation activeTab={activeTab} onNavigate={goToTab} renderIcon={(name, size) => <Icon name={name} size={size} />} />
 
         <div className="sidebar-spacer" />
 
@@ -842,8 +894,8 @@ function App() {
           </div>
         </header>
 
-        <main className="main-content">
-          {activeTab === 'overview' && (
+        <main className="main-content" id="app-main" tabIndex={-1}>
+          {activeTab === 'overview' && !completedWorkout && (
             <Overview
               workout={workout}
               today={now}
@@ -864,10 +916,9 @@ function App() {
               onStartScaled={() => startWorkout(true)}
               onSaveRecovery={saveRecovery}
               greeting={greeting}
-              completedCount={data.history.length}
               history={data.history}
               extras={data.extrasSessions ?? []}
-              onStart={startWorkout}
+              onStart={() => startWorkout()}
               onRecover={() =>
                 updateData((current) =>
                   current.currentWorkout
@@ -875,14 +926,14 @@ function App() {
                     : { ...current, recoverySelected: true },
                 )
               }
-              onResume={startWorkout}
+              onResume={() => startWorkout()}
               onCancel={() => cancelWorkout()}
               onCancelToRecover={() => cancelWorkout(true)}
               onFinish={finishWorkout}
               onWorkoutChange={updateCurrentWorkout}
               timer={{
                 durationSeconds: data.restDurationSeconds,
-                remainingSeconds: data.timerRemainingSeconds,
+                remainingSeconds,
                 running: data.timerRunning,
                 deadline: data.timerDeadline,
                 notificationAvailable: typeof Notification !== 'undefined',
@@ -921,18 +972,22 @@ function App() {
             <RotationPage
               workout={workout}
               today={now}
-              onStart={startWorkout}
+              history={data.history}
+              onStart={() => startWorkout()}
               todayReadiness={(data.readiness ?? []).find((entry) => entry.date === getLocalDateKey())}
               activeWorkout={data.currentWorkout}
               onOpenReadiness={() => { setProgressView('readiness'); goToTab('progress') }}
               onStartScaled={() => startWorkout(true)}
               onSaveRecovery={saveRecovery}
+              onOpenCalisthenics={() => goToTab('calisthenics')}
               onOpenExtras={() => {
                 setExtraLaunchCategory(null)
                 setActiveTab('extras')
               }}
             />
           )}
+
+          {activeTab === 'calisthenics' && <CalisthenicsJourney trainingSource={data} today={now} iso={data.isoTeFle} records={data.skillBaselines ?? []} practices={data.skillPractices ?? []} reviews={data.skillReviews ?? []} onSaveReview={(expected, review) => updateData(current => ({ ...current, skillReviews: appendSkillReview(current.skillReviews ?? [], expected, review) }), true)} draft={data.skillPracticeDraft ?? null} onSaveDraft={(expected, next) => updateData(current => changeSkillPracticeDraft(current, expected, next), true)} onSavePractice={(record, expected) => updateData(current => finishSkillPractice(current, expected, record), true)} canSave={workoutWriteAvailable && !conflict} onBack={() => goToTab('rotation')} onOpenIso={() => goToTab('isotefle')} onSave={record => updateData(current => ({ ...current, skillBaselines: upsertSkillBaseline(current.skillBaselines ?? [], record) }), true)} />}
 
           {activeTab === 'isotefle' && <IsoTeFlePage data={data} onChange={updateData} />}
 
@@ -953,39 +1008,8 @@ function App() {
                     : [...(current.extrasFavourites ?? []), id],
                 }))
               }
-              timer={{
-                durationSeconds: data.restDurationSeconds,
-                remainingSeconds: data.timerRemainingSeconds,
-                running: data.timerRunning,
-                deadline: data.timerDeadline,
-                notificationAvailable: typeof Notification !== 'undefined',
-                notificationPermission,
-                pushConfigured,
-                notice: timerNotice,
-                onSelectDuration: selectRestDuration,
-                onStart: startRestTimer,
-                onPause: pauseRestTimer,
-                onReset: resetRestTimer,
-                onAdjust: adjustRestTimer,
-                onSkip: skipRestTimer,
-                autoStartOnSet: data.timerAutoStart ?? true,
-                countdownWarnings: data.timerCountdownWarnings ?? true,
-                vibrationEnabled: data.timerVibration ?? false,
-                onToggleAutoStart: (value: boolean) =>
-                  updateTimerPreference('timerAutoStart', value),
-                onToggleCountdownWarnings: (value: boolean) =>
-                  updateTimerPreference('timerCountdownWarnings', value),
-                onToggleVibration: (value: boolean) =>
-                  updateTimerPreference('timerVibration', value),
-                onWorkUnitComplete: () => {
-                  if (dataRef.current.timerAutoStart ?? true) {
-                    startRestTimer(true)
-                  }
-                },
-                onEnableNotifications: () => {
-                  void enableTimerNotifications()
-                },
-              }}
+              draft={data.extrasDraft ?? null}
+              onSaveDraft={saveExtrasDraft}
               onSave={saveExtraSession}
               onBack={() => {
                 setExtraLaunchCategory(null)
@@ -1002,8 +1026,8 @@ function App() {
           )}
 
           {activeTab === 'progress' && (
-            <div className="progress-tab-content">
-              <div className="progress-view-tabs" aria-label="Progress views">
+            <ViewPreferences.Provider value={progressPreferences}><div className="progress-tab-content">
+              <div className="progress-view-tabs" role="group" aria-label="Progress views">
                 <button type="button" className={progressView === 'readiness' ? 'selected' : ''} aria-pressed={progressView === 'readiness'} onClick={() => setProgressView('readiness')}>Daily readiness</button>
                 <button
                   type="button"
@@ -1060,29 +1084,30 @@ function App() {
                 </button>
               </div>
 
-              <div hidden={progressView !== 'dashboard'}>
+              {progressView === 'dashboard' && <div>
                 <PerformanceDashboard
                   history={data.history}
                   onOpenHistory={() => setActiveTab('history')}
                   onOpenStrengthProgress={() => setProgressView('strength')}
                 />
-              </div>
+              </div>}
 
               <div hidden={progressView !== 'readiness'}>
                 <ReadinessPage
+                  scheduledRest={!scheduledWorkout}
                   history={data.readiness ?? []}
                   workouts={data.history}
                   recoverySessions={data.recoverySessions ?? []}
                   onSave={(ratings) => updateData((current) => ({
                     ...current,
                     readiness: upsertReadinessCheckIn(current.readiness ?? [], ratings, getLocalDateKey()),
-                  }))}
+                  }), true)}
                 />
               </div>
 
-              <div hidden={progressView !== 'strength'}>
+              {progressView === 'strength' && <div>
                 <StrengthProgressPage history={data.history} />
-              </div>
+              </div>}
 
               {progressView === 'muscle' && (
                 <MuscleBalance
@@ -1092,24 +1117,32 @@ function App() {
               )}
 
               <div hidden={progressView !== 'athletic'}>
-                <AthleticDevelopment />
+                <AthleticDevelopment onSaved={revision => { revisions.current.athletic = revision }} />
               </div>
 
-              <div hidden={progressView !== 'insights'}>
+              {progressView === 'insights' && <div>
                 <PersonalInsights history={data.history} />
-              </div>
+              </div>}
 
               <div hidden={progressView !== 'backup'}>
+                <p className="page-subtitle" role="status">
+                  {shell === 'ready' ? 'Offline startup is ready in this browser.'
+                    : shell === 'checking' ? 'Preparing offline startup…'
+                      : shell === 'waiting' ? 'An application update is waiting.'
+                        : 'Offline startup is unavailable. Keep an online connection when opening the app.'}
+                </p>
                 <BackupRecovery
+                  active={progressView === 'backup'}
+                  getRevisions={() => ({ ...revisions.current })}
                   onRestored={() => window.location.reload()}
                 />
               </div>
-            </div>
+            </div></ViewPreferences.Provider>
           )}
 
-          {activeTab === 'body' && <BodyMeasurements />}
+          {activeTab === 'body' && <BodyMeasurements onSaved={revision => { revisions.current.measurements = revision }} />}
 
-          {completedWorkout && (
+          {activeTab === 'overview' && completedWorkout && (
             <section className={`workout-completion ${completedWorkout.workoutId === 'pull' || completedWorkout.workoutId === 'core' ? 'field-workout-completion' : ''}`}>
               <div className="completion-topline">
                 <span className="eyebrow">HUSHHUSS // SESSION CLEARED</span>
@@ -1118,29 +1151,17 @@ function App() {
 
               <div className="completion-content">
                 <div className="completion-copy">
-                  <span className="eyebrow">ANOTHER ONE IN THE BOOKS</span>
-                  <h1>SESSION<br />CLEARED.</h1>
-
-                  <p>
-                    {completedWorkout.workoutName} day completed.
-                    You showed up and put in the work.
-                  </p>
-
-                  <div className="completion-stats">
-                    <span>WORKOUT SAVED</span>
-                    <span>PROGRESS UPDATED</span>
-                    <span>WEEKLY PLAN CONTINUES</span>
+                  <h1 ref={completionHeading} tabIndex={-1}>Workout saved.</h1>
+                  <p>{completedWorkout.workoutName}</p>
+                  <dl className="completion-record">
+                    <div><dt>Elapsed time</dt><dd>{Math.floor(completedWorkout.durationSeconds / 60)} min {completedWorkout.durationSeconds % 60} sec</dd></div>
+                    <div><dt>Exercises marked done</dt><dd>{completedWorkout.exercises.filter(exercise => exercise.completed).length}</dd></div>
+                    <div><dt>Sets marked done</dt><dd>{completedWorkout.exercises.reduce((count, exercise) => count + exercise.sets.filter(set => set.completed).length, 0)}</dd></div>
+                  </dl>
+                  <div className="completion-actions">
+                    <button className="button-primary" onClick={() => goToTab('overview')}>Back to Today</button>
+                    <button className="button-secondary" onClick={() => goToTab('history')}>View History</button>
                   </div>
-
-                  <button
-                    className="button-primary"
-                    onClick={() => {
-                      setCompletedWorkout(null)
-                      setActiveTab('overview')
-                    }}
-                  >
-                    Back to overview <span aria-hidden="true">→</span>
-                  </button>
                 </div>
 
                 <div className="completion-mascot">
@@ -1168,7 +1189,7 @@ function App() {
                         OPTIONAL · ONLY IF YOU FEEL LIKE IT
                       </span>
 
-                      <h2>GOT MORE IN THE TANK?</h2>
+                      <h2>Optional Extras</h2>
 
                       <strong>{category.name}</strong>
 
@@ -1211,34 +1232,10 @@ function App() {
         </main>
       </div>
 
-      <nav className="mobile-nav" aria-label="Main navigation">
-        {navigation.map((item) => (
-          <button
-            className={`mobile-nav-link ${activeTab === item.id ? 'selected' : ''}`}
-            key={item.id}
-            onClick={() => goToTab(item.id)}
-            aria-current={activeTab === item.id ? 'page' : undefined}
-            aria-label={item.label}
-          >
-            <Icon name={item.icon} size={20} />
+      <AppNavigation mobile activeTab={activeTab} onNavigate={goToTab} renderIcon={(name, size) => <Icon name={name} size={size} />} />
 
-            <span>{item.id === 'body' ? 'Body' : item.label}</span>
-          </button>
-        ))}
-      </nav>
+      </fieldset>
 
-      {storageError && (
-        <div className="storage-alert" role="alert">
-          <strong>Local data notice</strong>
-          <span>{storageError}</span>
-          <button
-            onClick={() => setStorageError(null)}
-            aria-label="Dismiss data notice"
-          >
-            Dismiss
-          </button>
-        </div>
-      )}
     </div>
   )
 }
@@ -1253,7 +1250,6 @@ function Overview({
   recoverySelected,
   todayReadiness,
   greeting,
-  completedCount,
   history,
   extras,
   onStart,
@@ -1278,7 +1274,6 @@ function Overview({
   recoverySelected: boolean
   todayReadiness?: ReadinessCheckIn
   greeting: string
-  completedCount: number
   history: AppData['history']
   extras: ExtraSessionRecord[]
   onStart: () => void
@@ -1302,32 +1297,15 @@ function Overview({
         ? 'recovery'
         : 'planned'
 
-  const lowerBodyExercises = workout ? getLowerBodyExercises(workout) : []
-
   return (
-    <>
+    <div className="gym-today">
       <div className="page-heading">
         <div>
-          <div className="eyebrow">A LITTLE BETTER, EVERY SESSION</div>
-          <h1>{greeting}</h1>
-          <p className="page-subtitle">
-            Make today’s training work for you.
-          </p>
-        </div>
-
-        <div className="weekly-chip">
-          <Icon name="spark" size={16} /> YOUR PACE, YOURS
+          <div className="eyebrow">TRAINING JOURNAL</div>
+          <h1>Today</h1>
+          <p className="page-subtitle">{greeting}</p>
         </div>
       </div>
-
-      <ReadinessDecisionPanel
-        checkIn={todayReadiness}
-        workout={workout}
-        activeWorkout={activeWorkout}
-        onOpenCheckIn={onOpenReadiness}
-        onStartScaled={onStartScaled}
-        onSaveRecovery={onSaveRecovery}
-      />
 
       <section
         className={`hero-card today-brief ${
@@ -1349,12 +1327,12 @@ function Overview({
 
           <h2>
             {dayStatus === 'recovery'
-              ? 'Take the space you need.'
+              ? 'Recovery selected'
               : dayStatus === 'active'
-                ? `${activeWorkout?.template.name ?? 'Workout'}, in progress.`
+                ? activeWorkout?.template.name ?? 'Workout'
                 : dayStatus === 'rest'
-                  ? 'Recovery is part of the plan.'
-                  : `${workout?.name ?? 'Workout'}, on your terms.`}
+                  ? 'Scheduled rest day'
+                  : workout?.name ?? 'Scheduled workout'}
           </h2>
 
           <p>
@@ -1365,9 +1343,9 @@ function Overview({
                     activeWorkout?.exercises.filter(
                       (exercise) => !exercise.completed,
                     ).length ?? 0
-                  } exercises left. Your session is saved on this device.`
+                  } exercises remaining.`
                 : dayStatus === 'rest'
-                  ? 'Saturday and Sunday are rest days. There is no gym session to catch up on.'
+                  ? 'Your weekday plan stays on schedule.'
                   : workout?.description}
           </p>
 
@@ -1428,110 +1406,6 @@ function Overview({
         </div>
       </section>
 
-      <XpCard history={history} extras={extras} />
-
-      <div className="section-heading">
-        <div>
-          <div className="eyebrow">YOUR TRAINING, AT A GLANCE</div>
-          <h2>The plan</h2>
-        </div>
-
-        <button className="text-link" onClick={onOpenRotation}>
-          See weekly schedule <Icon name="arrow" size={16} />
-        </button>
-      </div>
-
-      <div className="dashboard-grid">
-        <section className="panel next-panel">
-          <div className="panel-topline">
-            <span className="panel-label">{workout ? 'TODAY’S SESSION' : 'TODAY'}</span>
-
-            {workout ? <span className="tiny-pill"><span className="status-dot" /> READY WHEN YOU ARE</span> : <span className="tiny-pill"><Icon name="moon" size={14} /> REST DAY</span>}
-          </div>
-
-          <div className="next-workout-row">
-            <div className="workout-index">
-              {workout ? String(workouts.findIndex((item) => item.id === workout.id) + 1).padStart(2, '0') : '—'}
-            </div>
-
-            <div className="next-workout-copy">
-              <h3>{workout?.name ?? 'Rest day'}</h3>
-              <p>{workout?.focus ?? 'Recovery · no gym session scheduled'}</p>
-            </div>
-
-            <button
-              className="round-arrow"
-              onClick={onStart}
-              disabled={!workout && !activeWorkout}
-              aria-label={activeWorkout ? 'Resume workout' : workout ? 'Start workout' : 'Rest day'}
-            >
-              <Icon name="chevron" size={18} />
-            </button>
-          </div>
-
-          <div className="panel-divider" />
-
-          <div className="leg-exercise">
-            <span className="leg-icon">
-              <Icon name="activity" size={17} />
-            </span>
-
-            <div>
-              <span className="micro-label">
-                {lowerBodyExercises.length === 0 ? 'SESSION EMPHASIS' : lowerBodyExercises.length === 1 ? 'LOWER-BODY MOVEMENT' : 'LOWER-BODY EMPHASIS'}
-              </span>
-              <strong>
-                {lowerBodyExercises.length ? lowerBodyExercises.map((exercise) => exercise.name).join(' · ') : workout?.focus ?? 'Take the day off or log gentle recovery.'}
-              </strong>
-            </div>
-          </div>
-
-          <p className="panel-footnote">
-            Follow the weekday plan, and use recovery when it fits. Missed
-            sessions are not carried forward or added to history.
-          </p>
-        </section>
-
-        <section className="panel recovery-panel">
-          <div className="recovery-icon">
-            <Icon name="moon" size={19} />
-          </div>
-
-          <div className="eyebrow">RECOVERY COUNTS</div>
-          <h3>No streaks. No pressure.</h3>
-
-          <p>There’s no daily target to keep up with. Rest days never create missed workouts or shift the weekday plan.</p>
-
-          <div className="recovery-footer">
-            <span className="recovery-status">
-              <span className="status-dot" />{' '}
-              {dayStatus === 'recovery'
-                ? 'RECOVERY SELECTED'
-              : dayStatus === 'rest' ? 'SCHEDULED REST DAY' : 'OPTIONAL, ALWAYS'}
-            </span>
-
-            {dayStatus === 'planned' && (
-              <button className="recovery-link" onClick={onRecover}>
-                Choose rest <Icon name="arrow" size={14} />
-              </button>
-            )}
-          </div>
-        </section>
-
-        <section className="panel rhythm-panel">
-          <div className="panel-label">YOUR RHYTHM</div>
-          <div className="rhythm-number">
-            {String(completedCount).padStart(2, '0')}
-          </div>
-          <div className="rhythm-caption">
-            completed sessions saved
-          </div>
-          <div className="rhythm-note">
-            <Icon name="spark" size={15} /> Small steps count.
-          </div>
-        </section>
-      </div>
-
       {activeWorkout && (
         <div id="active-workout">
           <WorkoutSession
@@ -1548,7 +1422,21 @@ function Overview({
           />
         </div>
       )}
-    </>
+      <ReadinessDecisionPanel
+          checkIn={todayReadiness}
+          workout={workout}
+          activeWorkout={activeWorkout}
+          onOpenCheckIn={onOpenReadiness}
+          onStartScaled={onStartScaled}
+          onSaveRecovery={onSaveRecovery}
+        />
+
+      <div className="today-journal-row">
+        <span>{history.length} completed {history.length === 1 ? 'session' : 'sessions'}</span>
+        <button className="text-link" onClick={onOpenRotation}>Weekly plan <Icon name="arrow" size={16} /></button>
+      </div>
+      <XpCard history={history} extras={extras} />
+    </div>
   )
 }
 
@@ -1584,6 +1472,7 @@ function RotationExerciseList({ workout }: { workout: Workout }) {
 function RotationPage({
   workout,
   today,
+  history,
   onStart,
   todayReadiness,
   activeWorkout,
@@ -1591,9 +1480,11 @@ function RotationPage({
   onStartScaled,
   onSaveRecovery,
   onOpenExtras,
+  onOpenCalisthenics,
 }: {
   workout: Workout | null
   today: Date
+  history: WorkoutRecord[]
   onStart: () => void
   todayReadiness?: ReadinessCheckIn
   activeWorkout: ActiveWorkout | null
@@ -1601,7 +1492,12 @@ function RotationPage({
   onStartScaled: () => void
   onSaveRecovery: (activity: RecoveryActivity, duration: number | null, notes: string) => Promise<boolean>
   onOpenExtras: () => void
+  onOpenCalisthenics: () => void
 }) {
+  const weekStart = new Date(today)
+  weekStart.setHours(0, 0, 0, 0)
+  weekStart.setDate(weekStart.getDate() - ((today.getDay() + 6) % 7))
+
   return (
     <>
       <div className="page-heading">
@@ -1616,15 +1512,6 @@ function RotationPage({
         </div>
       </div>
 
-      <ReadinessDecisionPanel
-        checkIn={todayReadiness}
-        workout={workout}
-        activeWorkout={activeWorkout}
-        onOpenCheckIn={onOpenReadiness}
-        onStartScaled={onStartScaled}
-        onSaveRecovery={onSaveRecovery}
-      />
-
       <section className="rotation-intro panel">
         <div className="rotation-intro-icon"><Icon name={workout ? 'activity' : 'moon'} size={21} /></div>
         <div>
@@ -1636,6 +1523,48 @@ function RotationPage({
           ? <button className="button-primary" onClick={onStart}>{activeWorkout ? 'Resume workout' : 'Start workout'} <Icon name="arrow" size={17} /></button>
           : <span className="tiny-pill"><Icon name="moon" size={14} /> RECOVERY DAY</span>}
       </section>
+
+      <details className="gym-disclosure train-readiness">
+        <summary>Readiness and recovery</summary>
+        <ReadinessDecisionPanel
+        checkIn={todayReadiness}
+        workout={workout}
+        activeWorkout={activeWorkout}
+        onOpenCheckIn={onOpenReadiness}
+        onStartScaled={onStartScaled}
+        onSaveRecovery={onSaveRecovery}
+      />
+      </details>
+
+      <section className="extras-plan-entry panel journey-entry"><div><div className="eyebrow">OPTIONAL · LONG-TERM SKILLS</div><h2>CALISTHENICS JOURNEY</h2><p>Record bodyweight skills and supporting foundations at your own pace.</p></div><button className="button-secondary" onClick={onOpenCalisthenics}>Explore skill paths <Icon name="arrow" size={17} /></button></section>
+
+      <div className="rotation-list">
+        {weeklyGymSchedule.map((entry, index) => {
+          const item = entry.workoutId ? workouts.find((candidate) => candidate.id === entry.workoutId) ?? null : null
+          const isToday = entry.dayOfWeek === today.getDay()
+          const date = new Date(weekStart)
+          date.setDate(weekStart.getDate() + index)
+          const dateKey = getLocalDateKey(date)
+          const status = item && activeWorkout?.workoutId === item.id && getLocalDateKey(new Date(activeWorkout.startedAt)) === dateKey
+            ? 'In progress'
+            : item && history.some(record => record.workoutId === item.id && getLocalDateKey(new Date(record.startedAt)) === dateKey)
+              ? 'Completed'
+              : isToday ? 'Today' : item && date > today ? 'Upcoming' : null
+          return <article className={`rotation-card panel ${item?.id === 'pull' || item?.id === 'core' ? 'field-rotation-card' : ''} ${isToday ? 'current' : ''}`} key={entry.day}>
+            <div className="rotation-card-top"><span className="rotation-card-number">{String(index + 1).padStart(2, '0')}</span><span className="micro-label">{entry.day.toUpperCase()}</span>{status && <span className="tiny-pill">{status}</span>}</div>
+            <h3>{item?.name ?? 'Rest'}</h3>
+            <p>{item?.focus ?? 'Recovery · no gym session scheduled'}</p>
+            {item ? <>
+              <div className="rotation-card-divider" />
+              <div className="rotation-duration"><Icon name="clock" size={15} /> {item.duration}</div>
+              <details className="gym-disclosure rotation-preview">
+                <summary>{item.exercises.length} exercises</summary>
+                <RotationExerciseList workout={item} />
+              </details>
+            </> : <div className="rotation-duration"><Icon name="moon" size={15} /> Rest day</div>}
+          </article>
+        })}
+      </div>
 
       <section className="extras-plan-entry panel">
         <div>
@@ -1649,27 +1578,10 @@ function RotationPage({
           </p>
         </div>
 
-        <button className="button-primary" onClick={onOpenExtras}>
+        <button className="button-secondary" onClick={onOpenExtras}>
           Explore EXTRAS <Icon name="arrow" size={17} />
         </button>
       </section>
-
-      <div className="rotation-list">
-        {weeklyGymSchedule.map((entry, index) => {
-          const item = entry.workoutId ? workouts.find((candidate) => candidate.id === entry.workoutId) ?? null : null
-          const isToday = entry.dayOfWeek === today.getDay()
-          return <article className={`rotation-card panel ${item?.id === 'pull' || item?.id === 'core' ? 'field-rotation-card' : ''} ${isToday ? 'current' : ''}`} key={entry.day}>
-            <div className="rotation-card-top"><span className="rotation-card-number">{String(index + 1).padStart(2, '0')}</span><span className="micro-label">{entry.day.toUpperCase()}</span>{isToday && <span className="tiny-pill"><span className="status-dot" /> TODAY</span>}</div>
-            <h3>{item?.name ?? 'Rest'}</h3>
-            <p>{item?.focus ?? 'Recovery · no gym session scheduled'}</p>
-            {item ? <>
-              <div className="rotation-card-divider" />
-              <div className="rotation-duration"><Icon name="clock" size={15} /> {item.duration}</div>
-              <RotationExerciseList workout={item} />
-            </> : <div className="rotation-duration"><Icon name="moon" size={15} /> Rest day</div>}
-          </article>
-        })}
-      </div>
 
       <p className="rotation-note">
         <Icon name="moon" size={16} /> A missed weekday session is skipped; later workouts stay on their scheduled day. Completed history is never generated or changed by the schedule.

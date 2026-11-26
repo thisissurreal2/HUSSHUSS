@@ -15,6 +15,12 @@ dist-ssr
 !.env.example
 .dev.vars*
 
+# Downloaded private keys and credential containers
+*.pem
+*.key
+*.p12
+*.pfx
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json

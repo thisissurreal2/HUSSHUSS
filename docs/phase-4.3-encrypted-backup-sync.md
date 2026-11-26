@@ -43,7 +43,7 @@ Enabling Contents write is a meaningful increase in access: a stolen or compromi
 
 - The existing encrypted-backup format and restore validation are reused; the plaintext backup format is never accepted by the upload endpoint.
 - Plaintext backup content remains in browser memory during encryption/decryption. It is not written to remote storage by this code.
-- The server accepts encrypted payloads up to 70 MiB. The existing local backup parser caps plaintext backup JSON at 50 MB. Very large backups may be constrained by browser memory, GitHub's Contents API, Cloudflare request limits, or network timeouts.
+- The app accepts backup files up to 50,000,000 UTF-8 bytes (50 MB). Encrypted exports account for the 16-byte authentication tag, Base64 expansion, and the JSON envelope before encryption. The plaintext capacity is about 37.5 MB and varies with envelope length. New cloud uploads use the same 50 MB encrypted-file limit, plus 16 KiB for the request wrapper. The server retains the legacy 70 MiB envelope limit for reading existing remote files; files over the local import limit still cannot be restored in the browser. Browser memory, GitHub's Contents API, Cloudflare request limits, and network timeouts can constrain transfers further.
 - A wrong passphrase, malformed encrypted envelope, interrupted download, or failed decryption is reported before local data is changed.
 - Restore uses the existing recovery-snapshot and atomic IndexedDB replacement path. If local recovery storage or IndexedDB fails, inspect the recovery UI and local exports before retrying.
 - A remote GitHub repository is not guaranteed permanent storage. Keep an independent encrypted export in a separately controlled location and keep the passphrase separately.

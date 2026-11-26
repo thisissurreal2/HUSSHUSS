@@ -2,29 +2,27 @@
 
 A mobile-first workout companion built with React, TypeScript, Vite, and Tailwind CSS.
 
-## Run locally
+## Current local setup and verification
+
+The locked Vite and lint toolchain requires Node.js `^20.19.0 || >=22.12.0`. Use a currently supported Node.js LTS release satisfying that range. From the project directory, run:
 
 ```powershell
-npm install
+npm ci
 npm run dev
 ```
 
-Open the local URL printed by Vite (usually `http://localhost:5173`).
-
-To preview the app on an iPhone connected to the same Wi-Fi:
+Open the local URL printed by Vite. To test a phone on the same Wi-Fi, use `npm run dev -- --host 0.0.0.0` and open the printed LAN address. Plain HTTP on another device is not a full HTTPS/PWA or push-notification test. Installation and background alerts require a supported browser and appropriate secure-context configuration.
 
 ```powershell
-npm run dev -- --host 0.0.0.0
-```
-
-Open `http://<your-computer-local-IP>:5173` in Safari. Use Safari's **Share → Add to Home Screen** to install the app shell. Phase 4.1 stores app data in that browser's IndexedDB; earlier LocalStorage records are migrated on first use. Offline caching and a service worker are not included.
-
-## Checks
-
-```powershell
-npm run build
+npm test
 npm run lint
+npm run build
+git diff --check
 ```
+
+Before release, follow the [dependency and deployment verification checklist](./docs/release-verification.md). A passing build is not a vulnerability audit or evidence of deployed configuration.
+
+The current gym programme is weekday-based (Push, Pull, Core & Legs, Chest & Back, Shoulders & Arms). IsoTeFle, Extras, readiness, measurements and assessments have independent records as appropriate. The phase notes below are historical implementation notes, not current setup instructions; later phases and the current limitations section take precedence.
 
 ## Phase 2 features
 
@@ -80,11 +78,11 @@ npm run lint
 - On first use, each existing LocalStorage data area is validated and copied in an atomic transaction. Workout version-1 records are upgraded using the existing workout migration. A separate readback validates the committed copy.
 - Migration is idempotent and can be retried after interruption. Existing LocalStorage values are never removed or changed; they remain available as a recovery source. Invalid records are reported and retained, and corrupt IndexedDB snapshots are archived before a valid replacement.
 - Each new IndexedDB write and corresponding local outbox entry commit together. The outbox remains local; no remote upload or authentication is enabled.
-- Backup exports read from IndexedDB. Backup restore and undo replace all three data areas atomically, retaining a pre-restore safety snapshot in LocalStorage.
+- Backup exports read from IndexedDB. Backup restore and undo now commit all three data areas, pending sync records and the recovery snapshot together in IndexedDB; legacy LocalStorage recovery points remain readable.
 
 ## Phase 4.2 GitHub connection foundation
 
-- Same-origin Cloudflare Pages Functions support first-time App installation callbacks and reconnecting an already-installed App to another browser/device using a short-lived state challenge and server-verified installation ID.
+- Install the GitHub App in GitHub for the private data repository only. In Backup & sync, pair this browser, choose **Connect this device**, and enter the numeric ID from the installation’s settings URL. The same-origin Functions verify a short-lived challenge and the installation. Browser redirect installation and callback routes are disabled.
 - The backend verifies the App ID, `thisissurreal2` account, selected-only installation scope, and exactly the private `thisissurreal2/HUSSHUSS-data` repository before issuing a session. GitHub credentials and installation tokens remain server-side.
 - The Backup & sync UI does not claim a connection without backend verification. A local Vite session without configured Pages Functions reports unavailable/unconfigured.
 - Phase 4.2 was connection-only. Phase 4.3 adds explicit encrypted-backup upload/download using the existing browser AES-256-GCM format. See [Phase 4.3 encrypted backup sync](./docs/phase-4.3-encrypted-backup-sync.md) and the [Phase 4.2 connection setup](./docs/phase-4.2-github-connection.md).
@@ -105,6 +103,12 @@ The Progress tab includes Personal Insights, which derives summaries from record
 
 GitHub connection and encrypted backup transfer require a correctly configured production Pages deployment and App installation; local Vite does not run Pages Functions. See the Phase 4.2 and Phase 4.3 documents before deployment. The [Phase 3.5 scaffold](./docs/phase-3.5-sync-scaffold.md) is retained as a historical pointer and is superseded by later phase documentation.
 
-A running timer uses an absolute deadline and catches up when the page wakes; browsers may delay background execution and alerts while suspended.
+Gym rest timers use a saved absolute deadline and catch up when the page wakes. Browsers may delay background execution and alerts while suspended. Extras is foreground-only and reopens the last saved remaining duration paused.
+
+The production app can reopen offline after an online visit completes setup. Backup & Recovery shows whether the app shell is ready in the current browser. Device storage clearing or eviction can require another online visit. Workout data stays in IndexedDB, separate from the static asset cache. Remote backups and background push delivery require a connection. See [release verification](docs/release-verification.md) for update behavior and recovery steps.
+
+Each persisted data category has a revision. If another tab has saved newer records, a stale write is rejected instead of overwriting them. Copy any unsaved entries before confirming reload; the app does not automatically merge conflicting edits. Restore and rollback invalidate old revisions. A local recovery point can disappear if site data is cleared, so keep an independent encrypted backup. Encrypted file imports are limited to 50,000,000 bytes; oversized exports are rejected before encryption.
+
+Current release verification limitations: local Chromium checks and mocked cloud integration tests do not establish physical iPhone/Safari, installed-PWA, screen-reader or live GitHub/Cloudflare behavior. Do not claim these are verified until tested in the intended environment.
 
 Routines are starter examples, not individualized coaching. Estimated 1RM is approximate, requires a completed weighted set of up to 12 reps, and is not a tested maximum. Load suggestions and plateau flags are transparent heuristics, not medical or coaching advice. No exercise demo videos or Supabase integration are included. `.env.example` remains a placeholder; no API keys are needed to run the local app.

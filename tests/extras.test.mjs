@@ -89,3 +89,51 @@ test('EXTRAS source can be isolated from main exposure and combined', () => {
   assert.equal(onlyExtra.muscles.find((item) => item.muscle === 'calves').weightedSets, 2)
   assert.equal(combined.muscles.find((item) => item.muscle === 'calves').weightedSets, 2)
 })
+
+
+test('Extras draft validates partial work and position without granting completed-session XP', () => {
+  const draft = extras.createExtrasDraft(['wrist-curls', 'dead-hangs'])
+  draft.session.exercises[0].units[0].completed = true
+  draft.exerciseIndex = 1
+  draft.paused = true
+  draft.remainingSeconds = 23
+  assert.equal(extras.isExtrasDraft(draft), true)
+  const data = { ...workoutStorage.createInitialData(), extrasDraft: draft }
+  assert.equal(workoutStorage.isAppData(data), true)
+  assert.deepEqual(workoutStorage.normalizeAppData(JSON.parse(JSON.stringify(data))).extrasDraft, draft)
+  assert.equal(xp.getXpSummary(data.history, data.extrasSessions).totalXp, 0)
+})
+
+test('malformed draft positions, timers, records and duplicate work units are rejected', () => {
+  const draft = extras.createExtrasDraft(['wrist-curls'])
+  for (const invalid of [null, {}, {...draft, exerciseIndex: 9}, {...draft, paused: 1}, {...draft, remainingSeconds: -1}, {...draft, restSeconds: 601}, {...draft, session: {...draft.session, xpEarned: 10}}, {...draft, session: {...draft.session, exercises: [null]}}]) assert.equal(extras.isExtrasDraft(invalid), false)
+  draft.session.exercises[0].units[1].id = draft.session.exercises[0].units[0].id
+  assert.equal(extras.isExtrasDraft(draft), false)
+})
+
+test('Extras finish atomically clears draft and repeated Finish cannot award XP twice', () => {
+  const draft = extras.createExtrasDraft(['wrist-curls'])
+  draft.session.exercises[0].units[0].completed = true
+  const original = { ...workoutStorage.createInitialData(), extrasDraft: draft, currentWorkout: workoutStorage.createActiveWorkout('push') }
+  const before = structuredClone(original)
+  const result = workoutStorage.finishExtrasDraft(original, draft.session.id)
+  assert.deepEqual(original, before)
+  assert.equal(result.extrasDraft, null)
+  assert.equal(result.extrasSessions.length, 1)
+  assert.equal(result.extrasSessions[0].xpEarned, 10)
+  assert.equal(workoutStorage.finishExtrasDraft(result, draft.session.id), result)
+  assert.deepEqual(result.currentWorkout, before.currentWorkout)
+  assert.deepEqual(result.isoTeFle, before.isoTeFle)
+  assert.equal(result.rotationIndex, before.rotationIndex)
+  assert.equal(workoutStorage.isAppData({...result, extrasDraft: draft}), false)
+})
+
+test('empty or missing Extras drafts cannot finish, and older snapshots remain valid', () => {
+  const data = workoutStorage.createInitialData()
+  assert.equal(workoutStorage.isAppData(data), true)
+  assert.equal(workoutStorage.normalizeAppData(data).extrasDraft, undefined)
+  assert.throws(() => workoutStorage.finishExtrasDraft(data, 'absent'))
+  data.extrasDraft = extras.createExtrasDraft(['dead-hangs'])
+  assert.throws(() => workoutStorage.finishExtrasDraft(data, data.extrasDraft.session.id), /No completed work/)
+  assert.ok(data.extrasDraft)
+})

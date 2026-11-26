@@ -1,4 +1,4 @@
-import { readPrimarySnapshot, writePrimarySnapshot } from './localDatabase'
+import { readPrimarySnapshot, writePrimarySnapshot, type SnapshotRead } from './localDatabase'
 
 export const ATHLETIC_STORAGE_KEY = 'husshuss.athletic'
 export const ATHLETIC_DATA_VERSION = 1
@@ -192,7 +192,7 @@ export function isAthleticData(value: unknown): value is AthleticData {
   })
 }
 
-export function readAthleticData(): Promise<{ data: AthleticData; error: string | null; usable: boolean }> {
+export function readAthleticData(): Promise<SnapshotRead<AthleticData>> {
   return readPrimarySnapshot(
     'athletic',
     ATHLETIC_STORAGE_KEY,
@@ -202,8 +202,8 @@ export function readAthleticData(): Promise<{ data: AthleticData; error: string 
   )
 }
 
-export function writeAthleticData(data: AthleticData): Promise<void> {
-  return writePrimarySnapshot('athletic', data, isAthleticData)
+export function writeAthleticData(data: AthleticData, expected: number): Promise<number> {
+  return writePrimarySnapshot('athletic', data, isAthleticData, expected)
 }
 
 export function createAthleticId(): string {

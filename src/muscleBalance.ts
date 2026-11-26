@@ -1,3 +1,4 @@
+import { getRecordedWork } from './strengthAnalytics'
 /**
  * Muscle Balance calculations (pure functions, no storage access).
  *
@@ -12,7 +13,7 @@
  */
 import { workouts } from './workouts'
 import type { WorkoutRecord } from './workoutStorage'
-import { getCompletedSets, isStandardRepRange } from './strengthAnalytics'
+import { getCompletedSets } from './strengthAnalytics'
 import { getMuscleEntry, getMuscleLabel, muscles, type MuscleId } from './muscleMap'
 import { getExtraExercise, type ExtraSessionRecord } from './extras'
 
@@ -233,11 +234,7 @@ export function computeExposure(records: WorkoutRecord[], days: number): Exposur
       }
 
       countedSets += sets.length
-      const loadedVolume = isStandardRepRange(exercise.targetReps)
-        ? sets.reduce((total, set) => (
-          set.weightKg !== null && set.weightKg > 0 ? total + set.weightKg * set.reps : total
-        ), 0)
-        : 0
+      const loadedVolume = getRecordedWork(exercise).volumeKg ?? 0
 
       for (const [muscle, weight] of Object.entries(entry.weights) as [MuscleId, number][]) {
         const added = weight * sets.length

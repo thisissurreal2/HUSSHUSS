@@ -1,4 +1,4 @@
-import { readPrimarySnapshot, writePrimarySnapshot } from './localDatabase'
+import { readPrimarySnapshot, writePrimarySnapshot, type SnapshotRead } from './localDatabase'
 
 export const MEASUREMENT_STORAGE_KEY = 'husshuss.measurements'
 export const MEASUREMENT_DATA_VERSION = 1
@@ -87,7 +87,7 @@ export function isMeasurementData(value: unknown): value is MeasurementData {
   return new Set(ids).size === ids.length && new Set(dates).size === dates.length
 }
 
-export function readMeasurementData(): Promise<{ data: MeasurementData; error: string | null; usable: boolean }> {
+export function readMeasurementData(): Promise<SnapshotRead<MeasurementData>> {
   return readPrimarySnapshot(
     'measurements',
     MEASUREMENT_STORAGE_KEY,
@@ -97,8 +97,8 @@ export function readMeasurementData(): Promise<{ data: MeasurementData; error: s
   )
 }
 
-export function writeMeasurementData(data: MeasurementData): Promise<void> {
-  return writePrimarySnapshot('measurements', data, isMeasurementData)
+export function writeMeasurementData(data: MeasurementData, expected: number): Promise<number> {
+  return writePrimarySnapshot('measurements', data, isMeasurementData, expected)
 }
 
 export function createMeasurementId(): string {

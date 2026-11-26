@@ -1,7 +1,8 @@
+import { useViewPreference } from './viewPreferences'
 import { useEffect, useMemo, useState } from 'react'
 import { readAthleticData, athleticCategories, builtInAssessments, type AthleticData } from './athleticStorage'
 import { readMeasurementData, type MeasurementData } from './measurementStorage'
-import { getExercisePerformances, getPersonalRecords } from './strengthAnalytics'
+import { getExerciseSessionSummaries as getExercisePerformances, getAnalyticsPersonalRecords as getPersonalRecords, getRecordedVolume, getRecordedWork } from './strengthAnalytics'
 import type { WorkoutRecord } from './workoutStorage'
 
 type Period = '7d' | '30d' | '90d' | 'all'
@@ -20,18 +21,10 @@ function getCompletedSetCount(history: WorkoutRecord[]): number {
   ), 0), 0)
 }
 
-function getVolume(history: WorkoutRecord[]): number {
-  return history.reduce((total, record) => total + record.exercises.reduce((exerciseTotal, exercise) => (
-    exerciseTotal + exercise.sets.reduce((setTotal, set) => (
-      set.completed && set.weightKg !== null && set.reps !== null
-        ? setTotal + set.weightKg * set.reps
-        : setTotal
-    ), 0)
-  ), 0), 0)
-}
+function getVolume(history: WorkoutRecord[]): number { return getRecordedVolume(history) }
 
 function formatVolume(value: number): string {
-  return `${Math.round(value).toLocaleString()} kg`
+  return `${Math.round(value).toLocaleString()} kg × reps`
 }
 
 function formatDate(timestamp: number): string {
@@ -39,7 +32,7 @@ function formatDate(timestamp: number): string {
 }
 
 export function PersonalInsights({ history }: { history: WorkoutRecord[] }) {
-  const [period, setPeriod] = useState<Period>('30d')
+  const [period, setPeriod] = useViewPreference<Period>('PersonalInsights.tsx:period', '30d')
   const [athletic, setAthletic] = useState<AthleticData>(() => ({
     version: 1,
     customAssessments: [],
@@ -88,6 +81,8 @@ export function PersonalInsights({ history }: { history: WorkoutRecord[] }) {
     }
   }, [history, now, period])
 
+  const quantities = current.flatMap(record => record.exercises.map(getRecordedWork))
+  const workByUnit = ['reps', 'sec', 'm', 'km'].map(unit => ({unit, value: quantities.filter(work => work.unit === unit).reduce((sum, work) => sum + work.quantity, 0)})).filter(work => work.value > 0)
   const currentVolume = getVolume(current)
   const previousVolume = getVolume(previous)
   const completedSets = getCompletedSetCount(current)
@@ -100,10 +95,13 @@ export function PersonalInsights({ history }: { history: WorkoutRecord[] }) {
     ? null
     : previous.length / (period === '7d' ? 1 : period === '30d' ? 30 / 7 : 90 / 7)
 
+  const performancesByExercise = useMemo(() => new Map(
+    [...new Set(history.flatMap(record => record.exercises.map(exercise => exercise.exerciseId)))].map(id => [id, getExercisePerformances(history, id)]),
+  ), [history])
   const strengthChanges: Change[] = []
   for (const record of current) {
     for (const exercise of record.exercises) {
-      const performances = getExercisePerformances(history, exercise.exerciseId)
+      const performances = performancesByExercise.get(exercise.exerciseId) ?? []
       const index = performances.findIndex((performance) => performance.record.id === record.id)
       if (index <= 0) continue
       const latest = performances[index]
@@ -216,6 +214,7 @@ export function PersonalInsights({ history }: { history: WorkoutRecord[] }) {
         <article className="performance-stat panel"><span>Athletic categories</span><strong>{recordedCategories.size} / {athleticCategories.length}</strong><small>with at least one saved assessment</small></article>
       </section>
 
+      <section className="analytics-unit-ledger" aria-label="Separate recorded quantities"><h2>Recorded work, by unit</h2>{workByUnit.length === 0 && <p>No completed quantities recorded in this period.</p>}<dl>{workByUnit.map(work => <div key={work.unit}><dt>{work.unit}</dt><dd>{work.value.toLocaleString()}</dd></div>)}</dl><p>Completed quantities stay separate. Explicit left/right values are added once. Legacy side totals without separate values are omitted. Resistance volume excludes assisted exercises, holds and carries.</p></section>
       <div className="insight-card-grid">
         <section className="backup-panel panel">
           <div className="eyebrow">TRAINING RHYTHM</div>
@@ -304,7 +303,7 @@ export function PersonalInsights({ history }: { history: WorkoutRecord[] }) {
         </section>
       </div>
 
-      <p className="insight-disclaimer">Period comparisons use rolling windows relative to when this page was opened. Training volume includes only completed sets with both weight and repetitions logged. These summaries describe recorded data; they do not assess fatigue, recovery, health, or training quality.</p>
+      <p className="insight-disclaimer">Period comparisons use rolling windows relative to when this page was opened. Repetition volume includes completed loaded reps only. Explicit left/right reps are summed once; unspecified side totals, assistance, durations and distances are excluded. These summaries describe recorded data; they do not assess fatigue, recovery, health, or training quality.</p>
     </div>
   )
 }

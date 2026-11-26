@@ -1,3 +1,4 @@
+import { RecordChart } from './RecordChart'
 import { useEffect, useState, type FormEvent } from 'react'
 import {
   athleticCategories,
@@ -130,64 +131,7 @@ function ResultChart({
       const value = metricValue(record, metric)
       return value === null ? [] : [{ record, value }]
     })
-  if (points.length === 0) {
-    return <div className="athletic-chart-empty">No recorded results for this metric yet.</div>
-  }
-
-  const left = 54
-  const right = 618
-  const top = 18
-  const bottom = 170
-  const values = points.map((point) => point.value)
-  const minimum = Math.min(...values)
-  const maximum = Math.max(...values)
-  const spread = maximum - minimum || Math.max(maximum * 0.1, 1)
-  const minAxis = Math.max(0, minimum - spread * 0.18)
-  const maxAxis = maximum + spread * 0.18
-  const firstTime = parseDate(points[0].record.date).getTime()
-  const lastTime = parseDate(points.at(-1)!.record.date).getTime()
-  const coordinates = points.map((point, index) => ({
-    ...point,
-    x: firstTime === lastTime
-      ? points.length === 1 ? (left + right) / 2 : left + (index / (points.length - 1)) * (right - left)
-      : left + ((parseDate(point.record.date).getTime() - firstTime) / (lastTime - firstTime)) * (right - left),
-    y: bottom - ((point.value - minAxis) / (maxAxis - minAxis)) * (bottom - top),
-  }))
-  const labels = coordinates.length <= 3
-    ? coordinates
-    : [coordinates[0], coordinates[Math.floor((coordinates.length - 1) / 2)], coordinates.at(-1)!]
-
-  return (
-    <div className="athletic-chart-wrap">
-      <svg className="athletic-chart" viewBox="0 0 640 220" role="img" aria-label={`${metric.label} chart with ${points.length} recorded results`}>
-        {[0, 1, 2, 3].map((step) => {
-          const y = top + (step / 3) * (bottom - top)
-          const value = maxAxis - (step / 3) * (maxAxis - minAxis)
-          return (
-            <g key={step}>
-              <line className="athletic-chart-grid" x1={left} x2={right} y1={y} y2={y} />
-              <text className="athletic-chart-axis" x={left - 8} y={y + 3} textAnchor="end">
-                {Number(value.toFixed(2)).toString()}
-              </text>
-            </g>
-          )
-        })}
-        {coordinates.length > 1 && (
-          <polyline className="athletic-chart-line" points={coordinates.map((point) => `${point.x},${point.y}`).join(' ')} />
-        )}
-        {coordinates.map((point) => (
-          <circle className="athletic-chart-point" key={point.record.id} cx={point.x} cy={point.y} r="5">
-            <title>{`${formatDate(point.record.date)} · ${formatValue(point.value, metric)}`}</title>
-          </circle>
-        ))}
-        {labels.map((point) => (
-          <text className="athletic-chart-date" key={`date-${point.record.id}`} x={point.x} y={bottom + 24} textAnchor="middle">
-            {new Intl.DateTimeFormat('en', { month: 'short', day: 'numeric' }).format(parseDate(point.record.date))}
-          </text>
-        ))}
-      </svg>
-    </div>
-  )
+  return <div className="athletic-chart-wrap"><RecordChart label={metric.label} unit={metric.unit} records={points.map(point=>({id:point.record.id,date:point.record.date+'T12:00:00',value:point.value}))}/></div>
 }
 
 function ResultSummary({
@@ -245,7 +189,7 @@ function AssessmentHistory({
       {ordered.map((record) => (
         <article className="athletic-history-card" key={record.id}>
           <div className="athletic-history-head">
-            <div><span className="eyebrow">ASSESSMENT</span><h3>{formatDate(record.date)}</h3></div>
+            <h3><time dateTime={record.date}>{formatDate(record.date)}</time></h3>
             <div className="athletic-history-actions">
               <button type="button" disabled={saving} onClick={() => onEdit(record)}>Edit</button>
               <button type="button" className="athletic-delete-button" disabled={saving} onClick={() => onDelete(record)}>Delete</button>
@@ -266,7 +210,8 @@ function AssessmentHistory({
   )
 }
 
-export function AthleticDevelopment() {
+export function AthleticDevelopment({ onSaved }: { onSaved: (revision: number) => void }) {
+  const [revision, setRevision] = useState(-1)
   const [athleticData, setAthleticData] = useState<AthleticData>({
     version: 1,
     customAssessments: [],
@@ -294,6 +239,7 @@ export function AthleticDevelopment() {
     let active = true
     void readAthleticData().then((loaded) => {
       if (!active) return
+      setRevision(loaded.revision)
       setAthleticData(loaded.data)
       setStorageError(loaded.error)
       setWriteAvailable(loaded.usable)
@@ -316,7 +262,9 @@ export function AthleticDevelopment() {
     if (!dataReady || !writeAvailable || saving) return false
     setSaving(true)
     try {
-      await writeAthleticData(next)
+      const committed = await writeAthleticData(next, revision)
+      setRevision(committed)
+      onSaved(committed)
       setAthleticData(next)
       setStorageError(null)
       return true
@@ -523,7 +471,7 @@ export function AthleticDevelopment() {
       <div className="page-heading">
         <div>
           <div className="eyebrow">ATHLETIC DEVELOPMENT</div>
-          <h1>Track your capabilities.</h1>
+          <h1>Athletic development</h1>
           <p className="page-subtitle">Personal performance indicators, not a single score or a required training plan.</p>
         </div>
       </div>
@@ -545,7 +493,7 @@ export function AthleticDevelopment() {
         <>
           <section className="athletic-panel">
             <div className="athletic-section-heading">
-              <div><span className="eyebrow">SEVEN PERFORMANCE AREAS</span><h2>Your assessment map</h2></div>
+              <h2>Choose an assessment area</h2>
               <button className="athletic-text-button" type="button" onClick={() => setView('log')}>Log an assessment</button>
             </div>
             <div className="athletic-category-grid">
@@ -593,7 +541,7 @@ export function AthleticDevelopment() {
                     }}
                   >
                     <span><strong>{record.assessmentName}</strong><small>{athleticCategories.find((item) => item.id === record.category)?.label}</small></span>
-                    <time>{formatDate(record.date)}</time>
+                    <time dateTime={record.date}>{formatDate(record.date)}</time>
                   </button>
                 ))}
               </div>
@@ -654,7 +602,7 @@ export function AthleticDevelopment() {
       )}
 
       {view === 'log' && (
-        <section className="athletic-panel">
+        <section className="athletic-panel athletic-entry-panel">
           <div className="athletic-section-heading">
             <div><span className="eyebrow">{editingId ? 'EDIT RESULT' : 'OPTIONAL TEST'}</span><h2>{editingId ? 'Update assessment' : 'Log an assessment'}</h2></div>
             {editingId && <button className="athletic-text-button" type="button" onClick={resetForm}>Cancel edit</button>}

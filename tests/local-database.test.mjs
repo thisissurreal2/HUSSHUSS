@@ -4,7 +4,7 @@ import { createServer } from 'vite'
 
 class MemoryDatabase {
   constructor() {
-    this.version = 3
+    this.version = 4
     this.stores = new Map()
     this.keyPaths = new Map()
     this.transactionCount = 0
@@ -209,7 +209,7 @@ test('valid migrated IndexedDB data remains the primary snapshot', async () => {
       () => null,
       { workouts: [] },
     )
-    assert.deepEqual(result, { data: validSnapshot, error: null, usable: true })
+    assert.deepEqual(result, { data: validSnapshot, revision: 0, error: null, usable: true })
     assert.equal(database.stores.get('recovery').size, 0)
   } finally {
     if (originalWindow === undefined) delete globalThis.window

@@ -29,6 +29,34 @@ function record(id, completedAt, exerciseId, name, targetSets, targetReps, value
 
 const bench = { exerciseId: 'barbell-bench-press', name: 'Barbell Bench Press', targetSets: 3, targetReps: '5–8' }
 
+test('saved set labels follow the recorded prescription and load, including historic carry units', () => {
+  const carry = { exerciseId: 'farmer-carries', name: 'Farmer carries' }
+  const set = Object.freeze({ reps: 35, weightKg: 12.25 })
+  for (const [targetReps, expected] of [
+    ['30–40 seconds', '12.25 kg · 35 sec'],
+    ['30–40 metres', '12.25 kg · 35 m'],
+    ['30–40 kilometres', '12.25 kg · 35 km'],
+    ['distance', '12.25 kg · 35 (unit unspecified)'],
+    ['as prescribed', '12.25 kg · 35 (unit unspecified)'],
+  ]) assert.equal(analytics.formatRecordedSet(set, Object.freeze({ ...carry, targetReps })), expected)
+
+  assert.equal(analytics.formatRecordedSet({ weightKg: null, reps: 8 }, bench), '8 reps')
+  assert.equal(analytics.formatRecordedSet({ weightKg: 0, reps: 8 }, bench), '0 kg · 8 reps')
+  assert.equal(analytics.formatRecordedSet({ weightKg: null, reps: null }, bench), '—')
+  const assisted = { exerciseId: 'assisted-pull-ups', name: 'Assisted pull-ups', targetReps: '5–10' }
+  assert.equal(analytics.formatRecordedSet({ weightKg: 20, reps: 8 }, assisted), '20 kg assist · 8 reps')
+})
+
+test('saved set labels keep recorded sides distinct without inventing missing values for older sets', () => {
+  const balance = Object.freeze({ exerciseId: 'single-leg-balance', name: 'Single-leg balance', targetReps: '30 seconds per side' })
+  const unequal = Object.freeze({ weightKg: null, reps: 24, leftReps: 24, rightReps: 30 })
+  assert.equal(analytics.formatRecordedSet(unequal, balance), 'L 24 / R 30 sec')
+  assert.equal(analytics.formatRecordedSet({ weightKg: null, reps: null, rightReps: 25 }, balance), 'L — / R 25 sec')
+  assert.equal(analytics.formatRecordedSet({ weightKg: null, reps: 20 }, balance), '20 sec · Sides not recorded')
+  const curls = { exerciseId: 'cable-curls', name: 'Cable curls', targetReps: '10–15 per arm' }
+  assert.equal(analytics.formatRecordedSet({ ...unequal, weightKg: 5, leftReps: 10, rightReps: 12 }, curls), '5 kg · L 10 / R 12 reps')
+})
+
 test('first exposure gives no invented target and identifies new exercises', () => {
   const plan = analytics.getProgressionPlan([], bench)
   assert.equal(plan.status, 'New exercise')
@@ -214,4 +242,50 @@ test('assistance loads are excluded from estimated 1RM and weighted PR calculati
   assert.equal(performance.estimatedOneRepMaxKg, null)
   assert.equal(performance.topWeightKg, null)
   assert.equal(analytics.getPersonalRecords([assisted]).length, 0)
+})
+
+
+test('analytics summarize each legacy duplicate slot once and retain strongest valid estimate', () => {
+  const first = record('duplicate', 10000, bench.exerciseId, bench.name, 1, '5–8', [[20, 8]])
+  first.exercises.push(record('second', 10000, bench.exerciseId, bench.name, 1, '5–8', [[40, 10]]).exercises[0])
+  const original = structuredClone(first)
+  const summary = analytics.getExerciseSessionSummaries([first], bench.exerciseId)[0]
+  assert.equal(summary.slots.length, 2)
+  assert.equal(summary.sets.length, 2)
+  assert.equal(summary.volumeKg, 560)
+  assert.equal(summary.topWeightKg, 40)
+  assert.ok(Math.abs(summary.estimatedOneRepMaxKg - 53.3333333333) < 0.00001)
+  assert.equal(analytics.getRecordedVolume([first]), 560)
+  assert.equal(analytics.getAnalyticsPersonalRecords([first]).length, 1)
+  assert.deepEqual(first, original)
+  // Existing award/progression lookup stays unchanged; no retroactive XP changes.
+  assert.equal(analytics.getExercisePerformances([first], bench.exerciseId)[0].sets.length, 1)
+})
+
+test('unit-aware analytics separate seconds, metres, kilometres, assistance and explicit sides', () => {
+  const make = (id,target,weight,reps) => record(id,10000,id,id,1,target,[[weight,reps]]).exercises[0]
+  const slots = [make('weighted','8',20,10),make('hold','30 sec',12,30),make('carry','30 metres',25,40),make('km','1 km',null,2),make('assisted-pull-up','5–8',20,8),make('bodyweight','8–12',null,10)]
+  const side = make('side','10 per side',5,8);side.sets[0].leftReps=8;side.sets[0].rightReps=10;slots.push(side)
+  const legacy = make('legacy','10 per side',100,10);slots.push(legacy)
+  const timeSide = make('balance','30 sec per side',null,20);timeSide.sets[0].leftReps=20;timeSide.sets[0].rightReps=25;slots.push(timeSide)
+  assert.equal(analytics.getRecordedVolume([{exercises:slots}]),290)
+  assert.deepEqual(analytics.getRecordedWork(slots[1]),{unit:'sec',quantity:30,volumeKg:null})
+  assert.deepEqual(analytics.getRecordedWork(slots[2]),{unit:'m',quantity:40,volumeKg:null})
+  assert.deepEqual(analytics.getRecordedWork(slots[3]),{unit:'km',quantity:2,volumeKg:null})
+  assert.equal(analytics.getRecordedWork(side).quantity,18)
+  assert.equal(analytics.getRecordedWork(legacy).quantity,0)
+  assert.equal(analytics.getRecordedWork(timeSide).quantity,45)
+  assert.equal(analytics.getRecordedWork(make('unknown','as prescribed',20,30)).volumeKg,null)
+})
+
+test('later duplicate slots contribute when the first slot is empty; partial and mixed-unit records remain separate', () => {
+  const r = record('partial',10000,'carry','Carry',1,'30 sec',[[10,30]])
+  r.exercises[0].sets[0].completed=false
+  r.exercises.push(record('later',10000,'carry','Carry',1,'30 metres',[[20,40]]).exercises[0])
+  const s = analytics.getExerciseSessionSummaries([r],'carry')[0]
+  assert.equal(s.sets.length,1)
+  assert.equal(s.topWeightKg,20)
+  assert.equal(s.volumeKg,null)
+  assert.equal(s.estimatedOneRepMaxKg,null)
+  assert.deepEqual(s.slots.map(analytics.getRecordedWork).map(x=>[x.unit,x.quantity]),[['sec',0],['m',40]])
 })

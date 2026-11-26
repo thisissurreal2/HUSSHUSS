@@ -1,10 +1,13 @@
+import { useViewPreference } from './viewPreferences'
+import { RecordChart } from './RecordChart'
+import { getRecordedVolume as recordedVolume } from './strengthAnalytics'
 import { useState } from 'react'
 import type { WorkoutRecord } from './workoutStorage'
 import {
   formatDate,
   formatKg,
-  getExercisePerformances,
-  getPersonalRecords,
+  getExerciseSessionSummaries as getExercisePerformances,
+  getAnalyticsPersonalRecords as getPersonalRecords,
   type ExercisePerformance,
   type PersonalRecord,
 } from './strengthAnalytics'
@@ -192,11 +195,7 @@ function getImprovedExercises(history: WorkoutRecord[]): {
   }).sort((a, b) => b.change - a.change).slice(0, 3)
 }
 
-function getRecordedVolume(record: WorkoutRecord): number {
-  return record.exercises.reduce((total, exercise) => (
-    total + (getExercisePerformances([record], exercise.exerciseId)[0]?.volumeKg ?? 0)
-  ), 0)
-}
+function getRecordedVolume(record: WorkoutRecord): number { return recordedVolume([record]) }
 
 function getHighestVolumeWorkout(history: WorkoutRecord[]): { name: string; date: number; volume: number } | null {
   let highest: { name: string; date: number; volume: number } | null = null
@@ -288,35 +287,7 @@ function TrendChart({
       : performance.volumeKg
     return value === null ? [] : [{ value, date: performance.record.completedAt, id: performance.record.id }]
   }).slice(-8)
-  if (points.length === 0) {
-    return <div className="performance-empty">No completed weighted sets are available for this trend.</div>
-  }
-  const min = Math.min(...points.map((point) => point.value))
-  const max = Math.max(...points.map((point) => point.value))
-  const range = max - min || Math.max(max * 0.1, 1)
-  const coords = points.map((point, index) => ({
-    ...point,
-    x: points.length === 1 ? 10 : 10 + (index / (points.length - 1)) * 280,
-    y: 82 - ((point.value - (min - range * 0.1)) / (range * 1.2)) * 68,
-  }))
-  return (
-    <svg className="performance-trend-chart" viewBox="0 0 300 108" role="img"
-      aria-label={`${metric === 'estimated1RM' ? 'Estimated 1RM' : 'Volume load'} trend over ${points.length} logged sessions`}>
-      <line className="performance-chart-grid" x1="8" x2="292" y1="82" y2="82" />
-      <polyline className="performance-chart-line" points={coords.map((point) => `${point.x},${point.y}`).join(' ')} />
-      {coords.map((point) => (
-        <circle className="performance-chart-point" key={point.id} cx={point.x} cy={point.y} r="3.5">
-          <title>{`${formatDate(point.date)} · ${metric === 'estimated1RM' ? `${formatKg(point.value)} kg e1RM` : `${Math.round(point.value)} kg × reps`}`}</title>
-        </circle>
-      ))}
-      <text className="performance-chart-label" x="8" y="103">
-        {new Intl.DateTimeFormat('en', { month: 'short', day: 'numeric' }).format(new Date(coords[0].date))}
-      </text>
-      <text className="performance-chart-label" x="292" y="103" textAnchor="end">
-        {new Intl.DateTimeFormat('en', { month: 'short', day: 'numeric' }).format(new Date(coords.at(-1)!.date))}
-      </text>
-    </svg>
-  )
+  return <RecordChart label={metric === 'estimated1RM' ? 'Estimated 1RM' : 'Repetition volume'} unit={metric === 'estimated1RM' ? 'kg' : 'kg × reps'} records={points.map(point=>({...point,date:new Date(point.date).toISOString()}))}/>
 }
 
 function FrequencyBars({
@@ -336,7 +307,7 @@ function FrequencyBars({
         <div className="frequency-bars">
           {buckets.map((bucket) => (
             <div className="frequency-bar-item" key={bucket.key} title={`${bucket.label}: ${bucket.count} workouts`}>
-              <span className="frequency-bar-count">{bucket.count || ''}</span>
+              <span className="frequency-bar-count">{bucket.count}</span>
               <span className="frequency-bar-track">
                 <span style={{ height: `${bucket.count === 0 ? 0 : Math.max(8, (bucket.count / maximum) * 100)}%` }} />
               </span>
@@ -355,7 +326,7 @@ function ActivityHeatmap({ days }: { days: { key: string; date: Date; count: num
   const maxCount = Math.max(...days.map((day) => day.count), 1)
   const firstDayOffset = days.length > 0 ? (days[0].date.getDay() + 6) % 7 : 0
   return (
-    <div className="activity-heatmap" role="img" aria-label="Completed workout activity calendar">
+    <><div className="activity-heatmap" role="img" aria-label="Completed workout activity calendar">
       {Array.from({ length: firstDayOffset }, (_, index) => (
         <span className="activity-day activity-day-empty" key={`pad-${index}`} aria-hidden="true" />
       ))}
@@ -367,7 +338,7 @@ function ActivityHeatmap({ days }: { days: { key: string; date: Date; count: num
           aria-label={`${day.key}: ${day.count} completed workouts`}
         />
       ))}
-    </div>
+    </div><details className="gym-disclosure activity-data"><summary>Activity by date</summary><p>Completed gym workouts only. Dates not listed have no completed gym workouts recorded; they are not classified as missed sessions.</p><ul>{days.filter(day=>day.count>0).map(day=><li key={day.key}><time dateTime={day.key}>{day.key}</time><strong>{day.count} workout{day.count===1?'':'s'}</strong></li>)}</ul>{!days.some(day=>day.count>0) && <p>No completed workouts in this window.</p>}</details></>
   )
 }
 
@@ -422,9 +393,9 @@ export function PerformanceDashboard({
   onOpenHistory: () => void
   onOpenStrengthProgress: () => void
 }) {
-  const [period, setPeriod] = useState<Period>('30d')
-  const [trendExerciseId, setTrendExerciseId] = useState('')
-  const [trendMetric, setTrendMetric] = useState<DashboardMetric>('estimated1RM')
+  const [period, setPeriod] = useViewPreference<Period>('PerformanceDashboard.tsx:period', '30d')
+  const [trendExerciseId, setTrendExerciseId] = useViewPreference('PerformanceDashboard.tsx:trendExerciseId', '')
+  const [trendMetric, setTrendMetric] = useViewPreference<DashboardMetric>('PerformanceDashboard.tsx:trendMetric', 'estimated1RM')
   const [now] = useState(() => new Date())
   const periodHistory = filterByPeriod(history, period, now)
   const periodWorkouts = [...periodHistory].sort((a, b) => a.completedAt - b.completedAt)

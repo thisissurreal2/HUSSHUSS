@@ -19,7 +19,7 @@ const HEIGHT = 258
 const CENTER_X = 180
 const CENTER_Y = 165
 const RADIUS = 92
-const LABEL_RADIUS = 113
+const LABEL_RADIUS = 103
 const RINGS = [0.25, 0.5, 0.75, 1]
 
 function formatNumber(value: number): string {
@@ -167,7 +167,7 @@ function MuscleDetail({ stat, result }: { stat: MuscleStat; result: MuscleBalanc
       )}
       {stat.volumeLoadKg > 0 && (
         <p className="performance-note">
-          Mapped volume load: {Math.round(stat.volumeLoadKg).toLocaleString()} kg × reps (loaded rep-range sets only).
+          Mapped volume load: {Math.round(stat.volumeLoadKg).toLocaleString()} kg × reps (recorded loaded repetitions; explicit left/right values included).
           Compare it with this muscle in other periods, not with other muscles.
         </p>
       )}

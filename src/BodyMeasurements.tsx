@@ -1,3 +1,4 @@
+import { RecordChart } from './RecordChart'
 import { useEffect, useState, type FormEvent } from 'react'
 import {
   createEmptyMeasurementValues,
@@ -102,7 +103,9 @@ function parseFormValues(formValues: Record<MeasurementKey, string>): {
 function MeasurementChart({
   values,
   range,
+  unit,
 }: {
+  unit: string
   values: { date: string; value: number }[]
   range: DateRange
 }) {
@@ -111,74 +114,7 @@ function MeasurementChart({
     ? null
     : new Date(now - Number.parseInt(range, 10) * (range === '1y' ? 365 : 1) * 24 * 60 * 60 * 1000)
   const points = values.filter((item) => cutoff === null || parseDate(item.date) >= cutoff)
-  if (points.length === 0) {
-    return <div className="measurement-chart-empty">No recorded values in this date range.</div>
-  }
-
-  const width = 640
-  const height = 220
-  const left = 52
-  const right = 620
-  const top = 18
-  const bottom = 170
-  const measurements = points.map((point) => point.value)
-  const minimum = Math.min(...measurements)
-  const maximum = Math.max(...measurements)
-  const spread = maximum - minimum || Math.max(maximum * 0.1, 1)
-  const minAxis = Math.max(0, minimum - spread * 0.18)
-  const maxAxis = maximum + spread * 0.18
-  const firstTime = parseDate(points[0].date).getTime()
-  const lastTime = parseDate(points.at(-1)!.date).getTime()
-  const coordinates = points.map((point) => ({
-    ...point,
-    x: firstTime === lastTime
-      ? (left + right) / 2
-      : left + ((parseDate(point.date).getTime() - firstTime) / (lastTime - firstTime)) * (right - left),
-    y: bottom - ((point.value - minAxis) / (maxAxis - minAxis)) * (bottom - top),
-  }))
-  const labels = coordinates.length <= 3
-    ? coordinates
-    : [coordinates[0], coordinates[Math.floor((coordinates.length - 1) / 2)], coordinates.at(-1)!]
-
-  return (
-    <div className="measurement-chart-wrap">
-      <svg
-        className="measurement-chart"
-        viewBox={`0 0 ${width} ${height}`}
-        role="img"
-        aria-label={`Recorded measurement chart with ${points.length} entries`}
-      >
-        {[0, 1, 2, 3].map((step) => {
-          const y = top + (step / 3) * (bottom - top)
-          const value = maxAxis - (step / 3) * (maxAxis - minAxis)
-          return (
-            <g key={step}>
-              <line className="measurement-chart-grid" x1={left} x2={right} y1={y} y2={y} />
-              <text className="measurement-chart-axis" x={left - 8} y={y + 3} textAnchor="end">
-                {value.toFixed(1)}
-              </text>
-            </g>
-          )
-        })}
-        {coordinates.length > 1 && (
-          <polyline
-            className="measurement-chart-line"
-            points={coordinates.map((point) => `${point.x},${point.y}`).join(' ')}
-          />
-        )}
-        {coordinates.map((point) => (
-          <circle className="measurement-chart-point" key={point.date} cx={point.x} cy={point.y} r="5">
-            <title>{`${formatDate(point.date)} · ${point.value}`}</title>
-          </circle>
-        ))}
-        {labels.map((point) => (
-          <text className="measurement-chart-date" key={`date-${point.date}`} x={point.x} y={bottom + 24} textAnchor="middle">
-            {new Intl.DateTimeFormat('en', { month: 'short', day: 'numeric' }).format(parseDate(point.date))}
-          </text>
-        ))}
-      </svg>
-    </div>
-  )
+  return <div className="measurement-chart-wrap"><RecordChart label="Recorded measurement" unit={unit} records={points.map(point=>({id:point.date,date:point.date+'T12:00:00',value:point.value}))}/></div>
 }
 
 function MeasurementComparison({
@@ -247,7 +183,8 @@ function MeasurementComparison({
   )
 }
 
-export function BodyMeasurements() {
+export function BodyMeasurements({ onSaved }: { onSaved: (revision: number) => void }) {
+  const [revision, setRevision] = useState(-1)
   const [sessions, setSessions] = useState<MeasurementSession[]>([])
   const [storageError, setStorageError] = useState<string | null>(null)
   const [dataReady, setDataReady] = useState(false)
@@ -267,6 +204,7 @@ export function BodyMeasurements() {
     let active = true
     void readMeasurementData().then((loaded) => {
       if (!active) return
+      setRevision(loaded.revision)
       setSessions(loaded.data.sessions)
       setStorageError(loaded.error)
       setWriteAvailable(loaded.usable)
@@ -289,7 +227,9 @@ export function BodyMeasurements() {
     const nextData: MeasurementData = { version: 1, sessions: next }
     setSaving(true)
     try {
-      await writeMeasurementData(nextData)
+      const committed = await writeMeasurementData(nextData, revision)
+      setRevision(committed)
+      onSaved(committed)
       setSessions(next)
       setStorageError(null)
       return true
@@ -361,7 +301,7 @@ export function BodyMeasurements() {
       <div className="page-heading">
         <div>
           <div className="eyebrow">BODY MEASUREMENTS</div>
-          <h1>Track your own numbers.</h1>
+          <h1>Body measurements</h1>
           <p className="page-subtitle">Manual measurements, kept privately on this device. No estimates.</p>
         </div>
       </div>
@@ -382,7 +322,7 @@ export function BodyMeasurements() {
       {!dataReady && <p className="measurement-muted" role="status">Loading measurements…</p>}
 
       {view === 'log' && (
-        <section className="measurement-panel">
+        <section className="measurement-panel measurement-entry-panel">
           <div className="measurement-section-heading">
             <div><span className="eyebrow">{editingId ? 'UPDATE ENTRY' : 'NEW ENTRY'}</span><h2>{editingId ? 'Edit measurements' : 'Measurement session'}</h2></div>
             {editingId && <button className="measurement-secondary-button" type="button" onClick={resetForm}>Cancel edit</button>}
@@ -446,7 +386,7 @@ export function BodyMeasurements() {
                 {sortedSessions.map((session) => (
                   <article className="measurement-history-card" key={session.id}>
                     <div className="measurement-history-top">
-                      <div><span className="eyebrow">MEASUREMENT SESSION</span><h3>{formatDate(session.date)}</h3></div>
+                      <h3><time dateTime={session.date}>{formatDate(session.date)}</time></h3>
                       <div className="measurement-history-actions">
                         <button type="button" onClick={() => editSession(session)}>Edit</button>
                         <button type="button" className="measurement-delete-button" disabled={saving} onClick={() => { void deleteSession(session) }}>Delete</button>
@@ -489,7 +429,7 @@ export function BodyMeasurements() {
           <div className="measurement-chart-heading">
             <strong>{selectedField.label}</strong><span>{selectedField.unit} · {chartValues.length} recorded {chartValues.length === 1 ? 'value' : 'values'}</span>
           </div>
-          <MeasurementChart values={chartValues} range={range} />
+          <MeasurementChart values={chartValues} range={range} unit={selectedField.unit} />
           <div className="measurement-chart-summary">
             {chartValues.length > 0 && (
               <>

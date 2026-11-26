@@ -66,11 +66,6 @@ async function post(
   })
 }
 
-export async function registerPushServiceWorker(): Promise<ServiceWorkerRegistration | null> {
-  if (!('serviceWorker' in navigator) || !('PushManager' in window)) return null
-  return navigator.serviceWorker.register('/sw.js', { scope: '/' })
-}
-
 async function registerSubscription(
   subscription: PushSubscription,
   credentials?: DeviceCredentials,
@@ -118,7 +113,10 @@ export async function enablePushNotifications(): Promise<void> {
   const config = await configResponse.json() as PushConfig
   if (!config.vapidPublicKey) throw new Error('The notification service is missing its public key.')
 
-  const registration = await navigator.serviceWorker.ready
+  const registration = await navigator.serviceWorker.getRegistration()
+  if (!registration?.active) {
+    throw new Error('Background alerts are unavailable until the application finishes setup.')
+  }
   let subscription = await registration.pushManager.getSubscription()
 
   if (!subscription) {

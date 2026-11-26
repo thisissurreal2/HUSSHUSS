@@ -194,7 +194,8 @@ test('saved Jin Gu history and an unfinished practice load back from the existin
       jinGuSessions: [logged],
       activeJinGuSession: jinGu.createActiveJinGuSession(true, 20, '2026-11-15', 1_700_000_100_000),
     }
-    await workoutStorage.writeAppData(data)
+    const initial = await workoutStorage.readAppData()
+    await workoutStorage.writeAppData(data, initial.revision)
     const loaded = await workoutStorage.readAppData()
     assert.equal(loaded.usable, true)
     assert.deepEqual(loaded.data.jinGuSessions, [logged])

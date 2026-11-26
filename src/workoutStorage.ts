@@ -1,11 +1,12 @@
+import { isSkillReviews, type SkillReview, appendSkillPractice, isSkillBaselines, isSkillPractices, isSkillPracticeDraft, type SkillBaseline, type SkillPractice, type SkillPracticeDraft } from './calisthenicsJourney'
 import { getWorkout, workouts, type Exercise, type Workout, type WorkoutId } from './workouts'
-import { readPrimarySnapshot, writePrimarySnapshot } from './localDatabase'
-import { isExtraSessionRecord, type ExtraSessionRecord } from './extras'
+import { readPrimarySnapshot, writePrimarySnapshot, type SnapshotRead } from './localDatabase'
+import { isExtraSessionRecord, isExtrasDraft, completeExtraSession, type ExtrasDraft, type ExtraSessionRecord } from './extras'
 import { isReadinessCheckIn, type ReadinessCheckIn } from './readiness'
 import { isRecoverySession, type RecoverySession } from './readinessTraining'
 import { validateSubstitutionForExercise } from './exerciseSubstitutions'
 import { isActiveJinGuSession, isJinGuSession, type ActiveJinGuSession, type JinGuSession } from './jinGuData'
-import { isActiveIsoSession, isIsoScheduleEntry, isIsoSessionRecord, type ActiveIsoSession, type IsoScheduleEntry, type IsoSessionRecord } from './isotefleData'
+import { initialIso, isIsoData, type IsoData } from './isotefleData'
 
 export const STORAGE_KEY = 'husshuss.data'
 export const DATA_VERSION = 2
@@ -80,6 +81,7 @@ export type AppData = {
   timerDeadline: number | null
   timerRunning: boolean
   recoverySelected: boolean
+  extrasDraft?: ExtrasDraft | null
   extrasSessions?: ExtraSessionRecord[]
   extrasFavourites?: string[]
   timerAutoStart?: boolean
@@ -92,9 +94,11 @@ export type AppData = {
   activeJinGuSession?: ActiveJinGuSession | null
   jinGuHorseStanceTargetSeconds?: number
   jinGuHorseStanceTargetChangedAt?: number | null
-  isoTeFleSessions?: IsoSessionRecord[]
-  activeIsoTeFleSession?: ActiveIsoSession | null
-  isoTeFleSchedule?: IsoScheduleEntry[]
+  isoTeFle?: IsoData
+  skillBaselines?: SkillBaseline[]
+  skillPractices?: SkillPractice[]
+  skillPracticeDraft?: SkillPracticeDraft | null
+  skillReviews?: SkillReview[]
 }
 
 export const restPresets = [30, 60, 90, 120, 180] as const
@@ -121,9 +125,11 @@ export function createInitialData(): AppData {
     activeJinGuSession: null,
     jinGuHorseStanceTargetSeconds: 20,
     jinGuHorseStanceTargetChangedAt: null,
-    isoTeFleSessions: [],
-    activeIsoTeFleSession: null,
-    isoTeFleSchedule: [],
+    isoTeFle: initialIso(),
+    skillBaselines: [],
+    skillPractices: [],
+    skillPracticeDraft: null,
+    skillReviews: [],
     timerAutoStart: true,
     timerCountdownWarnings: true,
     timerVibration: false,
@@ -384,6 +390,7 @@ export function isAppData(value: unknown): value is AppData {
      || (value.timerAutoStart !== undefined && typeof value.timerAutoStart !== 'boolean')
      || (value.timerCountdownWarnings !== undefined && typeof value.timerCountdownWarnings !== 'boolean')
      || (value.timerVibration !== undefined && typeof value.timerVibration !== 'boolean')
+    || (value.extrasDraft !== undefined && value.extrasDraft !== null && !isExtrasDraft(value.extrasDraft))
     || (value.extrasSessions !== undefined && (!Array.isArray(value.extrasSessions) || !value.extrasSessions.every(isExtraSessionRecord)))
     || (value.extrasFavourites !== undefined && (!Array.isArray(value.extrasFavourites) || !value.extrasFavourites.every((id) => typeof id === 'string' && Boolean(id))))
     || (value.readiness !== undefined && (!Array.isArray(value.readiness) || !value.readiness.every(isReadinessCheckIn)))
@@ -396,9 +403,11 @@ export function isAppData(value: unknown): value is AppData {
     || (value.activeJinGuSession !== undefined && !(value.activeJinGuSession === null || isActiveJinGuSession(value.activeJinGuSession)))
     || (value.jinGuHorseStanceTargetSeconds !== undefined && ![20, 25, 30, 35].includes(value.jinGuHorseStanceTargetSeconds as number))
     || (value.jinGuHorseStanceTargetChangedAt !== undefined && !(value.jinGuHorseStanceTargetChangedAt === null || isTimestamp(value.jinGuHorseStanceTargetChangedAt)))) return false
-  if ((value.isoTeFleSessions !== undefined && (!Array.isArray(value.isoTeFleSessions) || !value.isoTeFleSessions.every(isIsoSessionRecord)))
-    || (value.activeIsoTeFleSession !== undefined && !(value.activeIsoTeFleSession === null || isActiveIsoSession(value.activeIsoTeFleSession)))
-    || (value.isoTeFleSchedule !== undefined && (!Array.isArray(value.isoTeFleSchedule) || !value.isoTeFleSchedule.every(isIsoScheduleEntry)))) return false
+  if (value.isoTeFle !== undefined && !isIsoData(value.isoTeFle)) return false
+  if (value.skillReviews !== undefined && !isSkillReviews(value.skillReviews)) return false
+  if (value.skillBaselines !== undefined && !isSkillBaselines(value.skillBaselines)) return false
+  if (value.skillPractices !== undefined && !isSkillPractices(value.skillPractices)) return false
+  if (value.skillPracticeDraft != null && (!isSkillPracticeDraft(value.skillPracticeDraft) || ((value.skillPractices as SkillPractice[] | undefined) ?? []).some(record => record.id === (value.skillPracticeDraft as SkillPracticeDraft).id))) return false
   const ids = value.history.map((record) => (record as WorkoutRecord).id)
   const activeWorkout = value.currentWorkout as ActiveWorkout | null
   const extras = (value.extrasSessions as ExtraSessionRecord[] | undefined) ?? []
@@ -408,10 +417,8 @@ export function isAppData(value: unknown): value is AppData {
   const preferredSubstitutions = (value.preferredSubstitutions as Record<string, string> | undefined) ?? {}
   const jinGuSessions = (value.jinGuSessions as JinGuSession[] | undefined) ?? []
   const activeJinGuSession = (value.activeJinGuSession as ActiveJinGuSession | null | undefined) ?? null
-  const isoTeFleSessions = (value.isoTeFleSessions as IsoSessionRecord[] | undefined) ?? []
-  const activeIsoTeFleSession = (value.activeIsoTeFleSession as ActiveIsoSession | null | undefined) ?? null
-  const isoTeFleSchedule = (value.isoTeFleSchedule as IsoScheduleEntry[] | undefined) ?? []
   return new Set(ids).size === ids.length
+    && !(value.extrasDraft && extras.some(session => session.id === (value.extrasDraft as ExtrasDraft).session.id))
     && new Set(extras.map((session) => session.id)).size === extras.length
     && new Set(favourites).size === favourites.length
     && readiness.every(isReadinessCheckIn)
@@ -420,9 +427,6 @@ export function isAppData(value: unknown): value is AppData {
     && isObject(preferredSubstitutions)
     && new Set(jinGuSessions.map((session) => session.id)).size === jinGuSessions.length
     && (!activeJinGuSession || !jinGuSessions.some((session) => session.id === activeJinGuSession.id))
-    && new Set(isoTeFleSessions.map((session) => session.id)).size === isoTeFleSessions.length
-    && (!activeIsoTeFleSession || !isoTeFleSessions.some((session) => session.id === activeIsoTeFleSession.id))
-    && new Set(isoTeFleSchedule.map((entry) => entry.id)).size === isoTeFleSchedule.length
     // The active session owns a full template snapshot. The legacy rotationIndex
     // remains preserved for older backups, but weekday scheduling selects the
     // new session independently of that historical cursor.
@@ -445,6 +449,7 @@ function isLegacyAppData(value: unknown): value is LegacyAppData {
      || (value.timerAutoStart !== undefined && typeof value.timerAutoStart !== 'boolean')
      || (value.timerCountdownWarnings !== undefined && typeof value.timerCountdownWarnings !== 'boolean')
      || (value.timerVibration !== undefined && typeof value.timerVibration !== 'boolean')
+    || (value.extrasDraft !== undefined && value.extrasDraft !== null && !isExtrasDraft(value.extrasDraft))
     || (value.extrasSessions !== undefined && (!Array.isArray(value.extrasSessions) || !value.extrasSessions.every(isExtraSessionRecord)))
     || (value.extrasFavourites !== undefined && (!Array.isArray(value.extrasFavourites) || !value.extrasFavourites.every((id) => typeof id === 'string' && Boolean(id))))
     || (value.readiness !== undefined && (!Array.isArray(value.readiness) || !value.readiness.every(isReadinessCheckIn)))
@@ -505,24 +510,31 @@ function migrateLegacyData(legacy: LegacyAppData): AppData {
     activeJinGuSession: legacy.activeJinGuSession ?? null,
     jinGuHorseStanceTargetSeconds: legacy.jinGuHorseStanceTargetSeconds ?? 20,
     jinGuHorseStanceTargetChangedAt: legacy.jinGuHorseStanceTargetChangedAt ?? null,
-    isoTeFleSessions: legacy.isoTeFleSessions ?? [],
-    activeIsoTeFleSession: legacy.activeIsoTeFleSession ?? null,
-    isoTeFleSchedule: legacy.isoTeFleSchedule ?? [],
+
   }
 }
 
+export function discardOldIsoTeFle(data: AppData): AppData {
+  if (!['isoTeFleSessions', 'activeIsoTeFleSession', 'isoTeFleSchedule'].some(key => Object.hasOwn(data, key))) return data
+  const updated = { ...data } as AppData & { isoTeFleSessions?: unknown; activeIsoTeFleSession?: unknown; isoTeFleSchedule?: unknown }
+  delete updated.isoTeFleSessions
+  delete updated.activeIsoTeFleSession
+  delete updated.isoTeFleSchedule
+  return updated
+}
+
 export function normalizeAppData(value: unknown): AppData | null {
-  if (isAppData(value)) return { ...value, extrasSessions: value.extrasSessions ?? [], extrasFavourites: value.extrasFavourites ?? [], timerAutoStart: value.timerAutoStart ?? true, timerCountdownWarnings: value.timerCountdownWarnings ?? true, timerVibration: value.timerVibration ?? false, readiness: value.readiness ?? [], recoverySessions: value.recoverySessions ?? [], preferredSubstitutions: value.preferredSubstitutions ?? {}, jinGuSessions: value.jinGuSessions ?? [], activeJinGuSession: value.activeJinGuSession ?? null, jinGuHorseStanceTargetSeconds: value.jinGuHorseStanceTargetSeconds ?? 20, jinGuHorseStanceTargetChangedAt: value.jinGuHorseStanceTargetChangedAt ?? null, isoTeFleSessions: value.isoTeFleSessions ?? [], activeIsoTeFleSession: value.activeIsoTeFleSession ?? null, isoTeFleSchedule: value.isoTeFleSchedule ?? [] }
-  return isLegacyAppData(value) ? migrateLegacyData(value) : null
+  if (isAppData(value)) return { ...discardOldIsoTeFle(value), extrasSessions: value.extrasSessions ?? [], extrasFavourites: value.extrasFavourites ?? [], timerAutoStart: value.timerAutoStart ?? true, timerCountdownWarnings: value.timerCountdownWarnings ?? true, timerVibration: value.timerVibration ?? false, readiness: value.readiness ?? [], recoverySessions: value.recoverySessions ?? [], preferredSubstitutions: value.preferredSubstitutions ?? {}, jinGuSessions: value.jinGuSessions ?? [], activeJinGuSession: value.activeJinGuSession ?? null, jinGuHorseStanceTargetSeconds: value.jinGuHorseStanceTargetSeconds ?? 20, jinGuHorseStanceTargetChangedAt: value.jinGuHorseStanceTargetChangedAt ?? null, isoTeFle: value.isoTeFle ?? initialIso(), skillBaselines: value.skillBaselines ?? [], skillPractices: value.skillPractices ?? [], skillPracticeDraft: value.skillPracticeDraft ?? null, skillReviews: value.skillReviews ?? [] }
+  return isLegacyAppData(value) ? normalizeAppData(migrateLegacyData(value)) : null
 }
 
-export async function readAppData(): Promise<{ data: AppData; error: string | null; usable: boolean }> {
-  const result = await readPrimarySnapshot('workouts', STORAGE_KEY, isAppData, normalizeAppData, createInitialData())
-  return { ...result, data: { ...result.data, extrasSessions: result.data.extrasSessions ?? [], extrasFavourites: result.data.extrasFavourites ?? [], timerAutoStart: result.data.timerAutoStart ?? true, timerCountdownWarnings: result.data.timerCountdownWarnings ?? true, timerVibration: result.data.timerVibration ?? false, readiness: result.data.readiness ?? [], recoverySessions: result.data.recoverySessions ?? [], preferredSubstitutions: result.data.preferredSubstitutions ?? {}, jinGuSessions: result.data.jinGuSessions ?? [], activeJinGuSession: result.data.activeJinGuSession ?? null, jinGuHorseStanceTargetSeconds: result.data.jinGuHorseStanceTargetSeconds ?? 20, jinGuHorseStanceTargetChangedAt: result.data.jinGuHorseStanceTargetChangedAt ?? null, isoTeFleSessions: result.data.isoTeFleSessions ?? [], activeIsoTeFleSession: result.data.activeIsoTeFleSession ?? null, isoTeFleSchedule: result.data.isoTeFleSchedule ?? [] } }
+export async function readAppData(): Promise<SnapshotRead<AppData>> {
+  const result = await readPrimarySnapshot('workouts', STORAGE_KEY, isAppData, normalizeAppData, createInitialData(), discardOldIsoTeFle)
+  return { ...result, data: normalizeAppData(result.data) ?? result.data }
 }
 
-export function writeAppData(data: AppData): Promise<void> {
-  return writePrimarySnapshot('workouts', data, isAppData)
+export function writeAppData(data: AppData, expected: number): Promise<number> {
+  return writePrimarySnapshot('workouts', discardOldIsoTeFle(data), isAppData, expected)
 }
 
 function parseWeight(value: string): number | null {
@@ -571,4 +583,28 @@ export function createWorkoutRecord(active: ActiveWorkout, completedAt = Date.no
       }
     }),
   }
+}
+
+/** Complete and remove the draft in the same snapshot transaction. Repeated finishes are no-ops. */
+export function finishExtrasDraft(data: AppData, id: string, now = Date.now()): AppData {
+  if ((data.extrasSessions ?? []).some(record => record.id === id)) return data
+  if (!data.extrasDraft || data.extrasDraft.session.id !== id) throw new Error('This Extras draft is no longer available. Reload to see the latest saved session.')
+  const record = completeExtraSession(data.extrasDraft.session, now)
+  if (record.status !== 'completed') throw new Error('No completed work to save. You can discard this session instead.')
+  return { ...data, extrasDraft: null, extrasSessions: [...(data.extrasSessions ?? []), record] }
+}
+
+function checkSkillDraft(data: AppData, expected: SkillPracticeDraft | null) {
+  const actual = data.skillPracticeDraft ?? null
+  if (JSON.stringify(actual) !== JSON.stringify(expected)) throw new Error('The saved practice draft changed. Reopen the journal before retrying.')
+}
+export function changeSkillPracticeDraft(data: AppData, expected: SkillPracticeDraft | null, next: SkillPracticeDraft | null): AppData {
+  checkSkillDraft(data, expected)
+  if (next && (!isSkillPracticeDraft(next) || (expected && expected.id !== next.id) || (data.skillPractices ?? []).some(record => record.id === next.id))) throw new Error('Invalid practice draft.')
+  return { ...data, skillPracticeDraft: next }
+}
+export function finishSkillPractice(data: AppData, expected: SkillPracticeDraft | null, record: SkillPractice): AppData {
+  checkSkillDraft(data, expected)
+  if (expected && record.id !== expected.id) throw new Error('Practice draft identity changed.')
+  return { ...data, skillPractices: appendSkillPractice(data.skillPractices ?? [], record), skillPracticeDraft: null }
 }

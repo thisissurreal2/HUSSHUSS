@@ -125,3 +125,34 @@ export function getExtraRecommendation(history: { workoutId: string; completedAt
   }
   return { category, reason: reasons[category] }
 }
+
+// Optional snapshot member. Historical completed records keep their existing format.
+export type ExtrasDraft = {
+  session: ExtraSessionRecord
+  exerciseIndex: number
+  paused: boolean
+  restSeconds: number
+  remainingSeconds: number
+}
+
+export function createExtrasDraft(ids: string[]): ExtrasDraft {
+  return { session: createExtraSession(ids), exerciseIndex: 0, paused: false, restSeconds: 90, remainingSeconds: 90 }
+}
+
+export function isExtrasDraft(value: unknown): value is ExtrasDraft {
+  try {
+    if (!value || typeof value !== 'object') return false
+    const draft = value as ExtrasDraft
+    const session = draft.session
+    if (!session || session.status !== 'cancelled' || session.completedAt !== null || session.xpEarned !== 0 || session.sessionBonusEarned !== false) return false
+    // Validate the work with the existing record rules without changing the draft.
+    if (!isExtraSessionRecord(completeExtraSession(session, session.startedAt))) return false
+    const units = session.exercises.flatMap(exercise => exercise.units)
+    return new Set(units.map(unit => unit.id)).size === units.length
+      && units.every(unit => unit.id.length > 0)
+      && Number.isInteger(draft.exerciseIndex) && draft.exerciseIndex >= 0 && draft.exerciseIndex < session.exercises.length
+      && typeof draft.paused === 'boolean'
+      && Number.isInteger(draft.restSeconds) && draft.restSeconds >= 15 && draft.restSeconds <= 600
+      && Number.isInteger(draft.remainingSeconds) && draft.remainingSeconds >= 0 && draft.remainingSeconds <= 600
+  } catch { return false }
+}

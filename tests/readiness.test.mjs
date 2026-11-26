@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
 import { after, before, test } from 'node:test'
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
 import { createServer } from 'vite'
 
 let vite
@@ -9,6 +11,7 @@ let training
 let workouts
 let xp
 let backup
+let ReadinessDecisionPanel
 
 before(async () => {
   vite = await createServer({ server: { middlewareMode: true, hmr: false }, appType: 'custom' })
@@ -18,11 +21,23 @@ before(async () => {
   workouts = (await vite.ssrLoadModule('/src/workouts.ts')).workouts
   xp = await vite.ssrLoadModule('/src/xp.ts')
   backup = await vite.ssrLoadModule('/src/backupStorage.ts')
+  ReadinessDecisionPanel = (await vite.ssrLoadModule('/src/ReadinessActions.tsx')).ReadinessDecisionPanel
 })
 
 after(async () => { await vite?.close() })
 
 const ratings = (overrides = {}) => ({ sleep: 3, energy: 3, soreness: 3, motivation: 3, stress: 3, ...overrides })
+
+test('starting on a caution day scales only with explicit consent, even if a click event is passed', () => {
+  const caution = { ...ratings({ sleep: 4, energy: 4, soreness: 2, stress: 2 }), score: 73 }
+  const planned = workouts.find(workout => workout.id === 'pull')
+  for (const consent of [undefined, false, { type: 'click' }]) {
+    assert.equal(training.chooseWorkoutPlan(planned, training.shouldScaleWorkout(caution, consent)), planned)
+  }
+  assert.notDeepEqual(training.chooseWorkoutPlan(planned, training.shouldScaleWorkout(caution, true)), planned)
+  assert.equal(training.shouldScaleWorkout({ ...caution, score: 50 }, true), false)
+  assert.equal(training.shouldScaleWorkout(undefined, true), false)
+})
 
 test('readiness normalizes weighted ratings and handles inverse soreness and stress', () => {
   assert.equal(readiness.calculateReadinessScore(ratings()), 50)
@@ -99,6 +114,42 @@ test('recommendations distinguish missing check-ins and all three training categ
   assert.equal(training.getTrainingRecommendation(middle).label, 'Scale back')
   assert.equal(training.getTrainingRecommendation(low).label, 'Recovery recommended')
   assert.ok(training.getTrainingRecommendation(low).factors.some((item) => item.includes('reduced')))
+})
+
+test('the training call reflects scheduled rest, preserves the score and keeps ongoing workouts actionable', () => {
+  const render = (props) => renderToStaticMarkup(createElement(ReadinessDecisionPanel, {
+    workout: null, activeWorkout: null, ...props,
+  }))
+  assert.match(render({}), /No check-in today/)
+  assert.match(render({}), /rest day in your gym plan/)
+  const checkIn = readiness.upsertReadinessCheckIn([], ratings({ sleep: 5, energy: 5, soreness: 1, motivation: 5, stress: 1 }), '2026-11-21')[0]
+  const rest = render({ checkIn })
+  assert.match(rest, /Scheduled rest day/)
+  assert.match(rest, /100<small>\/100/)
+  assert.match(rest, /High readiness/)
+  assert.doesNotMatch(rest, /Follow the planned session/)
+  assert.match(render({ checkIn, workout: workouts[0] }), /Train as planned/)
+  assert.match(render({ checkIn, activeWorkout: { id: 'saved' } }), /Your current workout stays unchanged/)
+  assert.match(render({ checkIn, activeWorkout: { id: 'saved' } }), /continue your saved session/)
+  assert.doesNotMatch(render({ checkIn, activeWorkout: { id: 'saved' } }), /Scheduled rest day/)
+})
+
+test('the check-in screen separates readiness from the gym plan on rest days at every score range', async () => {
+  const { ReadinessPage } = await vite.ssrLoadModule('/src/ReadinessView.tsx')
+  for (const [inputs, label] of [
+    [ratings({ sleep: 5, energy: 5, soreness: 1, motivation: 5, stress: 1 }), 'High readiness'],
+    [ratings({ sleep: 5 }), 'Caution range'],
+    [ratings(), 'Recovery range'],
+  ]) {
+    const history = readiness.upsertReadinessCheckIn([], inputs, readiness.getLocalDateKey())
+    const render = (scheduledRest) => renderToStaticMarkup(createElement(ReadinessPage, {
+      history, workouts: [], recoverySessions: [], scheduledRest,
+    }))
+    assert.match(render(true), /scheduled gym rest day/)
+    assert.ok(render(true).includes(label))
+    assert.doesNotMatch(render(true), /Follow today’s scheduled workout|reducing working weight/)
+    assert.doesNotMatch(render(false), /scheduled gym rest day/)
+  }
 })
 
 test('scaled plan trims about one quarter of sets, prioritizes accessories, and preserves the source programme', () => {
@@ -252,7 +303,13 @@ test('restore writes readiness and recovery entries into the established workout
         measurements: { version: 1, sessions: [] }, athletic: { version: 1, customAssessments: [], records: [] },
       },
     }
-    await backup.restoreBackup(bundle)
+    const measurements = await vite.ssrLoadModule('/src/measurementStorage.ts')
+    const athletic = await vite.ssrLoadModule('/src/athleticStorage.ts')
+    await backup.restoreBackup(bundle, {
+      workouts: (await storage.readAppData()).revision,
+      measurements: (await measurements.readMeasurementData()).revision,
+      athletic: (await athletic.readAthleticData()).revision,
+    })
     const restored = database.stores.get('records').get('workouts').snapshot
     assert.equal(restored.rotationIndex, 2)
     assert.deepEqual(restored.readiness, readings)
@@ -263,4 +320,29 @@ test('restore writes readiness and recovery entries into the established workout
     if (originalWindow === undefined) delete globalThis.window
     else globalThis.window = originalWindow
   }
+})
+
+
+test('record chart titles render as single strings without React title warnings', async (t) => {
+  const { RecordChart } = await vite.ssrLoadModule('/src/RecordChart.tsx')
+  const errors = t.mock.method(console, 'error', () => {})
+  const html = renderToStaticMarkup(createElement(RecordChart, {
+    label: 'Recorded value', unit: 'points', records: [
+      { id: 'a', date: '2026-11-21', value: 42 },
+      { id: 'b', date: '2026-11-22', value: null },
+    ],
+  }))
+  assert.match(html, /<title[^>]*>Recorded value\. points\. Use the entry selector or data table for exact values\. Missing entries are gaps\.<\/title>/)
+  assert.match(html, /<title>[^<]+ · 42 points<\/title>/)
+  assert.equal(errors.mock.calls.length, 0)
+})
+
+
+test('chart entry selector exposes the selected date and value or a missing observation', async () => {
+  const { RecordChart } = await vite.ssrLoadModule('/src/RecordChart.tsx')
+  const records = [{ id: 'a', date: '2026-11-21', value: 42 }, { id: 'b', date: '2026-11-22', value: null }]
+  const render = () => renderToStaticMarkup(createElement(RecordChart, {label: 'Recorded value', unit: 'points', records}))
+  assert.match(render(), /aria-valuetext="[^"<>]+: No record"/)
+  records[1].value = 43
+  assert.match(render(), /aria-valuetext="[^"<>]+: 43 points"/)
 })
