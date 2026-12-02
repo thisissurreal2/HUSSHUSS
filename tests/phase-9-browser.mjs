@@ -335,7 +335,7 @@ try {
   await until(() => page.evaluate("document.body.innerText.includes('Saved for today')"), 'readiness saved')
   offline = false
   assert.equal(await page.evaluate("fetch('/api/github/status').then(r => r.status)"), 401)
-  await page.click('Backup & sync')
+  await page.click('Backup & recovery')
   await until(() => page.evaluate("document.body.innerText.includes('Offline startup is ready')"), 'shell readiness displayed')
   const fixturePass = 'phase-9-fixture-only'
   async function enterImportPassphrase(value) {
@@ -367,7 +367,7 @@ try {
   await enterMeasurement(page, 73.5)
   await until(() => page.evaluate("document.querySelector('.measurement-fields input')?.value === ''"), 'online save settled')
   await choose(page, 'Progress')
-  await page.click('Backup & sync')
+  await page.click('Backup & recovery')
   await page.evaluate(`(() => {
     const transfer = new DataTransfer()
     transfer.items.add(new File([${JSON.stringify(encrypted)}], 'synthetic-backup.json', { type: 'application/json' }))
@@ -408,7 +408,7 @@ try {
   await choose(page, 'Progress')
   await page.click('Daily readiness')
   await until(() => page.evaluate("document.body.innerText.includes('SAVED CHECK-IN')"), 'restored readiness check-in')
-  await page.click('Backup & sync')
+  await page.click('Backup & recovery')
   await until(() => page.evaluate("document.body.innerText.includes('Restore previous local state')"), 'local recovery point')
   await page.evaluate('window.confirm = () => true')
   await page.click('Restore previous local state')
@@ -434,7 +434,7 @@ try {
     await page.open()
     assert.deepEqual(await page.evaluate(databaseDump), beforeFallback)
     await choose(page, 'Progress')
-    await page.click('Backup & sync')
+    await page.click('Backup & recovery')
     await until(() => page.evaluate("document.body.innerText.includes('Offline startup is unavailable')"), 'fallback accurately reports network-only startup')
     await choose(page, 'Measurements')
     await until(() => page.evaluate("document.querySelector('.measurement-primary-button')?.disabled === false"), 'fallback editor ready')
@@ -458,7 +458,7 @@ try {
     await page.open()
     assert.deepEqual(await page.evaluate(databaseDump), afterFallbackWrite)
     await choose(page, 'Progress')
-    await page.click('Backup & sync')
+    await page.click('Backup & recovery')
     await until(() => page.evaluate("document.body.innerText.includes('Offline startup is ready')"), 'candidate restores offline startup')
     assert.deepEqual(page.errors, [])
     outputs.push(['v4 network-only fallback preserves all IndexedDB stores, saves a new revision, and returns to the offline candidate without data changes', 'pass'])

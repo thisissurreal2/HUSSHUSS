@@ -441,8 +441,7 @@ export function PerformanceDashboard({
     <div className="performance-dashboard">
       <div className="page-heading">
         <div>
-          <div className="eyebrow">YOUR PROGRESS · TRAINING OVERVIEW</div>
-          <h1>Performance, at a glance.</h1>
+          <h1>Performance</h1>
           <p className="page-subtitle">A personal overview based on completed workouts saved on this device.</p>
         </div>
       </div>
@@ -450,7 +449,6 @@ export function PerformanceDashboard({
       <section className="performance-period-panel panel" aria-label="Performance time period">
         <div>
           <div className="eyebrow">TIME PERIOD</div>
-          <p>Update your dashboard summaries</p>
         </div>
         <div className="performance-period-tabs">
           {(Object.keys(periodLabels) as Period[]).map((value) => (
@@ -484,7 +482,7 @@ export function PerformanceDashboard({
         <div className="performance-section-heading">
           <div>
             <div className="eyebrow">TRAINING CONSISTENCY</div>
-            <h2>Show up when it works for you.</h2>
+            <h2>Workout frequency</h2>
           </div>
           <div className="performance-streaks">
             <span><strong>{streaks.current}</strong> current active weeks</span>
@@ -516,7 +514,7 @@ export function PerformanceDashboard({
         <div className="performance-section-heading">
           <div>
             <div className="eyebrow">STRENGTH OVERVIEW</div>
-            <h2>Progress from logged performance.</h2>
+            <h2>Strength trends</h2>
           </div>
           <button className="text-link" type="button" onClick={onOpenStrengthProgress}>Exercise progression →</button>
         </div>
@@ -590,7 +588,7 @@ export function PerformanceDashboard({
         <div className="performance-section-heading">
           <div>
             <div className="eyebrow">PERSONAL HIGHLIGHTS</div>
-            <h2>Patterns in your selected period.</h2>
+            <h2>Period highlights</h2>
           </div>
         </div>
         <div className="performance-highlights-grid">

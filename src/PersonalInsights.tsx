@@ -184,8 +184,7 @@ export function PersonalInsights({ history }: { history: WorkoutRecord[] }) {
       {storageError && <div className="athletic-alert" role="alert">{storageError}</div>}
       <div className="page-heading">
         <div>
-          <div className="eyebrow">YOUR PROGRESS · PERSONAL INSIGHTS</div>
-          <h1>Patterns, not pressure.</h1>
+          <h1>Personal insights</h1>
           <p className="page-subtitle">Observations from records you entered. No readiness score or coaching claims.</p>
         </div>
         <div className="weekly-chip">PERSONAL</div>

@@ -265,8 +265,8 @@ export function WorkoutSession({
     <section className={`workout-session panel ${fieldWorkout ? 'field-workout' : ''}`} aria-label={`${workout.name} workout session`}>
       <header className="workout-session-header">
         <div>
-          <div className="eyebrow">WORKOUT IN PROGRESS</div>
-          <h2>{workout.name} day</h2>
+          <div className="eyebrow">ACTIVE WORKOUT</div>
+          <h2>{workout.name}</h2>
         </div>
         <button className="quiet-button" onClick={onCancel}>Cancel workout</button>
       </header>
@@ -274,7 +274,7 @@ export function WorkoutSession({
       <div className="session-progress">
         <div className="session-progress-copy">
           <span>{completedExercises} of {workout.exercises.length} exercises complete</span>
-          <span>{allExercisesComplete ? 'Ready to finish' : 'In progress'}</span>
+          {allExercisesComplete && <span>Ready to finish</span>}
         </div>
         <div className="session-progress-track">
           <span style={{ width: `${(completedExercises / workout.exercises.length) * 100}%` }} />
@@ -297,8 +297,12 @@ export function WorkoutSession({
 
       <section className="session-main-workout" aria-labelledby="main-workout-heading">
         <div className="session-section-heading">
-          <div className="eyebrow">WORKING SETS</div>
-          <h3 id="main-workout-heading">Main workout</h3>
+          <h3 id="main-workout-heading">Working sets</h3>
+          {currentExerciseIndex >= 0 && (
+            <a className="gym-rest-link gym-current-link" href={`#gym-exercise-${currentExerciseIndex}`}>
+              Go to current exercise
+            </a>
+          )}
         </div>
         <RestTimer {...timerProps} compact />
         <details className="gym-disclosure exercise-jump">
@@ -646,7 +650,7 @@ export function RestTimer({
     <section className={`rest-timer panel ${compact ? 'gym-timer' : ''}`} id={compact ? 'gym-rest-timer' : undefined} tabIndex={compact ? -1 : undefined} aria-label="Rest timer">
       <div className="timer-topline">
         <div>
-          <div className="eyebrow">BETWEEN SETS</div>
+          {!compact && <div className="eyebrow">BETWEEN SETS</div>}
           <h3><Icon name="clock" size={17} /> Rest timer</h3>
         </div>
         <div className="timer-display" role="timer" aria-label={`${minutes} minutes ${seconds} seconds remaining`}>
@@ -668,7 +672,7 @@ export function RestTimer({
       </div>
       {compact ? (
         <details className="gym-disclosure timer-advanced">
-          <summary>Timer preferences & alerts</summary>
+          <summary>Timer settings</summary>
           {presets}
           <div className="timer-controls timer-options">{options}</div>
           {preferences}
@@ -697,17 +701,15 @@ export function HistoryPage({
     <>
       <div className="page-heading">
         <div>
-          <div className="eyebrow">YOUR WORK, AT YOUR PACE</div>
-          <h1>Workout history.</h1>
+          <h1>Workout history</h1>
           <p className="page-subtitle">A private record of sessions completed on this device.</p>
         </div>
         <div className="weekly-chip"><Icon name="clock" size={15} /> {history.length} {history.length === 1 ? 'SESSION' : 'SESSIONS'}</div>
       </div>
       {history.length === 0 ? (
         <section className="coming-soon panel history-empty">
-          <div className="eyebrow">NOTHING TO CATCH UP ON</div>
-          <h2>No completed sessions yet.</h2>
-          <p>Once you finish a workout, its exercises, sets, reps, and weights will be saved here.</p>
+          <h2>No workouts yet</h2>
+          <p>Finished workouts will appear here with their logged sets.</p>
         </section>
       ) : (
         <div className="history-list">

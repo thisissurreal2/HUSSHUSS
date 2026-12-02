@@ -1069,3 +1069,64 @@ summary:focus-visible {
 .skip-to-content:focus { transform: none; }
 #app-main { scroll-margin-top: 84px; }
 #app-main:focus-visible { outline: 2px solid var(--cyan); outline-offset: -2px; }
+
+.progress-view-picker { display: none; }
+
+.workout-session .session-section-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.gym-current-link,
+.workout-session .quiet-button {
+  min-height: 44px;
+}
+
+.gym-current-link {
+  display: inline-flex;
+  align-items: center;
+}
+
+.history-empty.coming-soon {
+  min-height: 0;
+  padding-block: clamp(24px, 6vw, 40px);
+}
+
+.iso-progress progress { accent-color: var(--cyan); }
+
+@media (max-width: 767px) {
+  .progress-tab-content > .progress-view-tabs { display: none; }
+  .progress-view-picker {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: center;
+    gap: var(--space-2);
+    margin-bottom: var(--space-4);
+    color: var(--muted);
+    font-size: .8125rem;
+  }
+  .progress-view-picker select {
+    min-width: 0;
+    width: 100%;
+    min-height: 44px;
+    padding: 6px 10px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-control);
+    background: var(--panel);
+    color: var(--text);
+    font: inherit;
+    font-size: 1rem;
+  }
+  .performance-period-tabs { flex-wrap: wrap; overflow: visible; }
+  .performance-period-tabs button { flex: 1 1 auto; min-height: 44px; }
+  .workout-session .gym-timer .timer-topline { margin-bottom: 0; }
+  .workout-session .gym-timer .timer-display { font-size: clamp(1.5rem, 7vw, 2rem); }
+  .workout-session .gym-timer .timer-advanced { margin-top: 4px; }
+}
+
+@media (max-width: 360px) {
+  .progress-view-picker { grid-template-columns: minmax(0, 1fr); }
+}

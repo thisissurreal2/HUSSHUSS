@@ -57,7 +57,7 @@ export function ReadinessPage({ history, workouts, recoverySessions, scheduledRe
 
   return <section className="readiness-page">
     <div className="page-heading">
-      <div><div className="eyebrow">DAILY READINESS · {today}</div><h1>Check in with yourself.</h1><p className="page-subtitle">A quick reflection to help shape today’s training.</p></div>
+      <div><div className="eyebrow">DAILY READINESS · {today}</div><h1>Readiness check-in</h1></div>
     </div>
     <div className={`readiness-result readiness-${category}`}>
       <div><span className="eyebrow">{matchesSaved ? 'SAVED CHECK-IN' : 'UNSAVED PREVIEW'}</span><strong>{score}<small>/100</small></strong><b>{scheduledRest ? readinessRangeLabels[category] : title(category)}</b></div>

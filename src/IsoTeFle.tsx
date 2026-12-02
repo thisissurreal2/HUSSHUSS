@@ -127,7 +127,7 @@ export function IsoTeFlePage({ data, onChange }: {
       {iso.active && <section className="panel iso-panel iso-resume">
         <div><span className="eyebrow">UNFINISHED SESSION</span><h2>{isoTemplates[iso.active.entry.template].name}</h2>
           <p>{sessionProgress(iso.active).done} of {sessionProgress(iso.active).total} entries logged</p></div>
-        <button type="button" className="button-primary" onClick={() => setRunning(true)}>Open saved session</button>
+        <button type="button" className="button-primary" onClick={() => setRunning(true)}>{iso.active.pausedAt === null ? 'Open saved session' : 'Open paused session'}</button>
       </section>}
       <nav className="isotefle-view-tabs" aria-label="IsoTeFle views">
         <button type="button" aria-pressed={view === 'week'} className={view === 'week' ? 'selected' : ''} onClick={() => setView('week')}>Training week</button>

@@ -580,8 +580,7 @@ export function BackupRecovery({ onRestored, getRevisions, active = true }: { on
     <div className="backup-recovery">
       <div className="page-heading">
         <div>
-          <div className="eyebrow">YOUR DATA · BACKUP & RECOVERY</div>
-          <h1>Keep a copy. Keep control.</h1>
+          <h1>Backup &amp; recovery</h1>
           <p className="page-subtitle">Local records stay primary. Export, restore, or explicitly sync an encrypted backup.</p>
         </div>
         <div className="weekly-chip">LOCAL FIRST</div>

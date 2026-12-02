@@ -113,8 +113,7 @@ export function StrengthProgressPage({ history }: { history: WorkoutRecord[] }) 
     <div className="strength-progress-page">
       <div className="page-heading">
         <div>
-          <div className="eyebrow">YOUR PROGRESS · STRENGTH PROGRESSION</div>
-          <h1>Strength, over time.</h1>
+          <h1>Exercise progression</h1>
           <p className="page-subtitle">A clear view of completed, logged working sets. Nothing is estimated from missing data.</p>
         </div>
         <div className="weekly-chip">LOCAL RECORDS</div>

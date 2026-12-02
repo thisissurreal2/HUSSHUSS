@@ -69,7 +69,16 @@ type IconName =
   | 'target'
   | 'trend'
 
-type ProgressView = 'dashboard' | 'strength' | 'muscle' | 'athletic' | 'insights' | 'backup' | 'readiness'
+const progressSections = [
+  ['readiness', 'Daily readiness'],
+  ['dashboard', 'Performance'],
+  ['strength', 'Exercise progression'],
+  ['muscle', 'Muscle balance'],
+  ['athletic', 'Athletic development'],
+  ['insights', 'Personal insights'],
+  ['backup', 'Backup & recovery'],
+] as const
+type ProgressView = typeof progressSections[number][0]
 
 function Icon({
   name,
@@ -164,12 +173,6 @@ function App() {
     month: 'long',
     day: 'numeric',
   }).format(now)
-
-  const greeting = now.getHours() < 12
-    ? 'Good morning.'
-    : now.getHours() < 18
-      ? 'Good afternoon.'
-      : 'Good evening.'
 
   useEffect(() => {
     const pause = () => {
@@ -294,7 +297,7 @@ function App() {
       setActiveTab('overview')
       window.requestAnimationFrame(() =>
         document.getElementById('active-workout')?.scrollIntoView({
-          behavior: 'smooth',
+          behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth',
         }),
       )
       return
@@ -323,7 +326,7 @@ function App() {
 
     window.requestAnimationFrame(() =>
       document.getElementById('active-workout')?.scrollIntoView({
-        behavior: 'smooth',
+        behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth',
       }),
     )
   }
@@ -796,6 +799,7 @@ function App() {
 
     setCompletedWorkout(null)
     setActiveTab(tab)
+    window.scrollTo({ top: 0, behavior: 'instant' })
   }
 
   if (!dataReady) {
@@ -915,7 +919,6 @@ function App() {
               onOpenReadiness={() => { setProgressView('readiness'); goToTab('progress') }}
               onStartScaled={() => startWorkout(true)}
               onSaveRecovery={saveRecovery}
-              greeting={greeting}
               history={data.history}
               extras={data.extrasSessions ?? []}
               onStart={() => startWorkout()}
@@ -1027,61 +1030,17 @@ function App() {
 
           {activeTab === 'progress' && (
             <ViewPreferences.Provider value={progressPreferences}><div className="progress-tab-content">
+              <label className="progress-view-picker">
+                <span>Progress section</span>
+                <select value={progressView} onChange={(event) => setProgressView(event.currentTarget.value as ProgressView)}>
+                  {progressSections.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+                </select>
+              </label>
               <div className="progress-view-tabs" role="group" aria-label="Progress views">
-                <button type="button" className={progressView === 'readiness' ? 'selected' : ''} aria-pressed={progressView === 'readiness'} onClick={() => setProgressView('readiness')}>Daily readiness</button>
-                <button
-                  type="button"
-                  className={progressView === 'dashboard' ? 'selected' : ''}
-                  aria-pressed={progressView === 'dashboard'}
-                  onClick={() => setProgressView('dashboard')}
-                >
-                  Performance dashboard
-                </button>
-
-                <button
-                  type="button"
-                  className={progressView === 'strength' ? 'selected' : ''}
-                  aria-pressed={progressView === 'strength'}
-                  onClick={() => setProgressView('strength')}
-                >
-                  Exercise progression
-                </button>
-
-                <button
-                  type="button"
-                  className={progressView === 'muscle' ? 'selected' : ''}
-                  aria-pressed={progressView === 'muscle'}
-                  onClick={() => setProgressView('muscle')}
-                >
-                  Muscle balance
-                </button>
-
-                <button
-                  type="button"
-                  className={progressView === 'athletic' ? 'selected' : ''}
-                  aria-pressed={progressView === 'athletic'}
-                  onClick={() => setProgressView('athletic')}
-                >
-                  Athletic development
-                </button>
-
-                <button
-                  type="button"
-                  className={progressView === 'insights' ? 'selected' : ''}
-                  aria-pressed={progressView === 'insights'}
-                  onClick={() => setProgressView('insights')}
-                >
-                  Personal insights
-                </button>
-
-                <button
-                  type="button"
-                  className={progressView === 'backup' ? 'selected' : ''}
-                  aria-pressed={progressView === 'backup'}
-                  onClick={() => setProgressView('backup')}
-                >
-                  Backup &amp; sync
-                </button>
+                {progressSections.map(([id, label]) => (
+                  <button type="button" key={id} className={progressView === id ? 'selected' : ''}
+                    aria-pressed={progressView === id} onClick={() => setProgressView(id)}>{label}</button>
+                ))}
               </div>
 
               {progressView === 'dashboard' && <div>
@@ -1249,7 +1208,6 @@ function Overview({
   onRemovePreferredSubstitution,
   recoverySelected,
   todayReadiness,
-  greeting,
   history,
   extras,
   onStart,
@@ -1273,7 +1231,6 @@ function Overview({
   onRemovePreferredSubstitution: (sourceId: string) => void
   recoverySelected: boolean
   todayReadiness?: ReadinessCheckIn
-  greeting: string
   history: AppData['history']
   extras: ExtraSessionRecord[]
   onStart: () => void
@@ -1301,9 +1258,7 @@ function Overview({
     <div className="gym-today">
       <div className="page-heading">
         <div>
-          <div className="eyebrow">TRAINING JOURNAL</div>
           <h1>Today</h1>
-          <p className="page-subtitle">{greeting}</p>
         </div>
       </div>
 
@@ -1502,14 +1457,10 @@ function RotationPage({
     <>
       <div className="page-heading">
         <div>
-          <div className="eyebrow">FIXED WEEKDAY TRAINING PLAN</div>
-          <h1>Your weekly plan.</h1>
+          <h1>Weekly plan</h1>
           <p className="page-subtitle">Monday through Friday training, with Saturday and Sunday for rest.</p>
         </div>
 
-        <div className="weekly-chip">
-          <Icon name="moon" size={16} /> SAT + SUN · REST
-        </div>
       </div>
 
       <section className="rotation-intro panel">

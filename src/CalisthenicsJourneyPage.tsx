@@ -70,7 +70,7 @@ export function CalisthenicsJourney({ trainingSource, today, iso, records, pract
     </nav>
     {!canSave && <p role="status" className="journey-caption">Local saving is unavailable. Resolve the storage notice before recording.</p>}
     <div id="journey-view-map" className="journey-view" hidden={view !== 'map'}>
-      <section className="panel journey-panel journey-intro"><div className="eyebrow">SIX INDEPENDENT PATHS</div><h2>Explore your skills.</h2><p>Choose a path to see its foundations, starting records and milestone reviews. Long-term goals are for reflection, not automatic unlocks.</p></section>
+      <section className="panel journey-panel journey-intro"><h2>Skill paths</h2><p>Choose a path to see its foundations and records.</p></section>
       <div className="journey-path-picker" role="group" aria-label="Skill paths">
         {skillPaths.map((path, index) => <button type="button" key={path.id} className="journey-path-card" aria-pressed={activePath === path.id} aria-controls={`journey-path-${path.id}`} onClick={() => setActivePath(path.id)}>
           <span className="journey-path-index">{String(index + 1).padStart(2, '0')} · {path.title}</span>
