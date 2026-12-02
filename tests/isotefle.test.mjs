@@ -2,12 +2,14 @@ import assert from 'node:assert/strict'
 import { after, before, test } from 'node:test'
 import { createServer } from 'vite'
 
-let vite, iso, storage, backup
+let vite, iso, storage, backup, adaptive, readiness
 before(async () => {
   vite = await createServer({ server: { middlewareMode: true, hmr: false }, appType: 'custom' })
   iso = await vite.ssrLoadModule('/src/isotefleData.ts')
   storage = await vite.ssrLoadModule('/src/workoutStorage.ts')
   backup = await vite.ssrLoadModule('/src/backupStorage.ts')
+  adaptive = await vite.ssrLoadModule('/src/isoRecommendations.ts')
+  readiness = await vite.ssrLoadModule('/src/readiness.ts')
 })
 after(async () => vite?.close())
 
@@ -89,7 +91,7 @@ test('partial sessions keep performed and skipped movements and cannot become gh
   assert.equal(iso.isIsoData({ ...iso.initialIso(), history: [finished, finished] }), false)
 })
 
-test('rescheduling retains identity, guards rest and adjacent conditioning, and detects gym overlap', () => {
+test('rescheduling retains identity and guards rest and adjacent conditioning', () => {
   const entry = iso.scheduledEntry('2026-11-23', [])
   const lower = iso.scheduledEntry('2026-11-26', [])
   const mobility = iso.scheduledEntry('2026-11-27', [])
@@ -97,8 +99,105 @@ test('rescheduling retains identity, guards rest and adjacent conditioning, and 
   assert.equal(iso.canMove(entry, '2026-11-27', '2026-11-24', [lower]), false)
   assert.equal(iso.canMove(entry, '2026-11-27', '2026-11-24', [mobility]), true)
   assert.equal(iso.scheduledEntry(entry.original, [{ ...entry, date: '2026-11-27' }]).id, entry.id)
-  assert.ok(iso.gymOverlap(entry).some(row => /Push/.test(row)))
-  assert.deepEqual(iso.gymOverlap(mobility), [])
+})
+
+const stamp = date => new Date(date + 'T12:00:00')
+const thursday = () => stamp('2026-11-26')
+const wednesday = () => stamp('2026-11-25')
+const ready = date => readiness.upsertReadinessCheckIn([], {
+  sleep: 5, energy: 5, soreness: 1, motivation: 5, stress: 1,
+}, date)
+
+function gymLog(exerciseId, completed = true, reason) {
+  return {
+    workoutId: 'push', workoutName: 'Synthetic gym workout', completedAt: wednesday().getTime(),
+    exercises: [{ exerciseId, substitutionReason: reason, sets: [{ completed, reps: 8 }] }],
+  }
+}
+
+test('unknown, incomplete and future data cannot establish recovery or completed activity', () => {
+  const state = storage.createInitialData()
+  state.readiness = [{ date: '2026-11-26', score: 100 }]
+  state.history = [gymLog('leg-press', false), { ...gymLog('leg-press'), completedAt: thursday().getTime() + 1 }]
+  const result = adaptive.getIsoRecommendation(state, state.isoTeFle, thursday())
+  assert.equal(result.kind, 'review')
+  assert.match(result.uncertainty, /No complete check-in/)
+  assert.equal(result.evidence.length, 0)
+  assert.ok(result.entry)
+  assert.ok(result.alternatives.every(entry => iso.isoTemplates[entry.template].kind === 'Mobility'))
+  assert.deepEqual(adaptive.getIsoRecommendation(JSON.parse(JSON.stringify(state)), state.isoTeFle, thursday()), result)
+  state.recoverySessions = [{ date: '2026-11-25', activity: 'rest', notes: 'Synthetic football note', createdAt: wednesday().getTime() }]
+  assert.deepEqual(adaptive.getIsoRecommendation(state, state.isoTeFle, thursday()), result)
+})
+
+test('same weekday recommendation changes with actual gym work and separates reference plans from evidence', () => {
+  const now = thursday()
+  const state = storage.createInitialData()
+  state.readiness = ready('2026-11-26')
+  const baseline = adaptive.getIsoRecommendation(state, state.isoTeFle, now)
+  assert.ok(baseline.plans.every(plan => plan.includes('planned')))
+  assert.ok(baseline.evidence.every(item => !item.includes('gym sets')))
+  state.history = [gymLog('leg-press')]
+  const changed = adaptive.getIsoRecommendation(state, state.isoTeFle, now)
+  assert.equal(changed.kind, 'gentle')
+  assert.match(changed.reason, /overlap/)
+  assert.ok(changed.evidence.some(item => item.includes('Synthetic gym workout')))
+  assert.notEqual(baseline.reason, changed.reason)
+})
+
+test('logged partial and full sessions count, and a missed plan does not become a task', () => {
+  const state = storage.createInitialData()
+  const entry = iso.scheduledEntry('2026-11-26', [])
+  const timestamp = thursday().getTime() - 60_000
+  const active = iso.startSession(entry, 1, timestamp)
+  const partial = iso.finishSession(iso.setPart(active, 0, 0, { value: 10, done: true }), timestamp + 1)
+  assert.equal(partial.status, 'partial')
+  for (const status of ['partial', 'completed']) {
+    state.isoTeFle.history = [{ ...partial, status }]
+    state.history = [gymLog('leg-press'), gymLog('romanian-deadlift')]
+    const result = adaptive.getIsoRecommendation(state, state.isoTeFle, thursday())
+    assert.equal(result.title, 'No extra session needed')
+    assert.equal(result.planned.length, 0)
+    assert.ok(result.evidence.some(item => item.includes(status)))
+  }
+  assert.equal(adaptive.getIsoRecommendation(storage.createInitialData(), iso.initialIso(), wednesday()).kind, 'rest')
+})
+
+test('paused state, recovery and symptom signals take precedence without duplicating journal records', () => {
+  const state = storage.createInitialData()
+  const entry = iso.scheduledEntry('2026-11-24', [])
+  state.isoTeFle.active = iso.pauseSession(iso.startSession(entry, 1, wednesday().getTime()), wednesday().getTime())
+  assert.equal(adaptive.getIsoRecommendation(state, state.isoTeFle, wednesday()).kind, 'resume')
+  state.recoverySelected = true
+  assert.equal(adaptive.getIsoRecommendation(state, state.isoTeFle, wednesday()).kind, 'rest')
+  state.skillPractices = [{
+    id: 'journal-1', skillId: 'strict-pull-up', value: 3, recordedAt: wednesday().getTime() - 10,
+    quality: 'Stopped due to discomfort', notes: '',
+  }]
+  const before = JSON.stringify(state)
+  const stop = adaptive.getIsoRecommendation(state, state.isoTeFle, wednesday())
+  assert.equal(stop.kind, 'stop')
+  assert.deepEqual(stop.alternatives, [])
+  assert.equal(JSON.stringify(state), before)
+  state.skillPractices = []
+  state.history = [gymLog('leg-press', false, 'pain')]
+  assert.equal(adaptive.getIsoRecommendation(state, state.isoTeFle, thursday()).kind, 'stop')
+  state.history = []
+  assert.equal(adaptive.getIsoRecommendation(state, state.isoTeFle, thursday(), true).kind, 'stop')
+})
+
+test('flexible moves retain the original identity and reject conflicts, stale entries and invalid dates', () => {
+  const state = iso.initialIso()
+  const entry = iso.scheduledEntry('2026-11-27', [])
+  assert.equal(adaptive.canRescheduleIso(entry, '2026-11-26', '2026-11-26', state), true)
+  assert.equal(adaptive.canRescheduleIso(entry, '2026-11-29', '2026-11-26', state), false)
+  assert.equal(adaptive.canRescheduleIso(entry, '2026-11-31', '2026-11-26', state), false)
+  const conflicting = { ...iso.scheduledEntry('2026-11-24', []), date: '2026-11-26' }
+  assert.equal(adaptive.canRescheduleIso(entry, '2026-11-26', '2026-11-26', { ...state, changes: [conflicting] }), false)
+  const moved = { ...state, changes: [{ ...entry, date: '2026-11-26' }] }
+  assert.equal(adaptive.editableIsoEntry(entry, moved), false)
+  assert.ok(adaptive.isoEntriesOn('2026-11-26', moved).some(item => item.id === entry.id))
+  assert.ok(adaptive.isoEntriesOn('2026-11-27', moved).every(item => item.id !== entry.id))
 })
 
 test('older backups discard only retired IsoTeFle state', async () => {

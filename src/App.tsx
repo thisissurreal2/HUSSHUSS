@@ -992,7 +992,7 @@ function App() {
 
           {activeTab === 'calisthenics' && <CalisthenicsJourney trainingSource={data} today={now} iso={data.isoTeFle} records={data.skillBaselines ?? []} practices={data.skillPractices ?? []} reviews={data.skillReviews ?? []} onSaveReview={(expected, review) => updateData(current => ({ ...current, skillReviews: appendSkillReview(current.skillReviews ?? [], expected, review) }), true)} draft={data.skillPracticeDraft ?? null} onSaveDraft={(expected, next) => updateData(current => changeSkillPracticeDraft(current, expected, next), true)} onSavePractice={(record, expected) => updateData(current => finishSkillPractice(current, expected, record), true)} canSave={workoutWriteAvailable && !conflict} onBack={() => goToTab('rotation')} onOpenIso={() => goToTab('isotefle')} onSave={record => updateData(current => ({ ...current, skillBaselines: upsertSkillBaseline(current.skillBaselines ?? [], record) }), true)} />}
 
-          {activeTab === 'isotefle' && <IsoTeFlePage data={data} onChange={updateData} />}
+          {activeTab === 'isotefle' && <IsoTeFlePage data={data} now={now} onChange={updateData} />}
 
           {activeTab === 'extras' && (
             <ExtrasPage

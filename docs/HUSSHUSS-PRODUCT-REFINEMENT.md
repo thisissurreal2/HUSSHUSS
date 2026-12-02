@@ -27,7 +27,7 @@ These local captures use disposable browser storage. Chrome also verified the Pr
 | History, 375 × 812 | [Original empty state](C:/Users/daniel/.codex/visualizations/2026/11/14/01a1da98-c094-7f30-a265-40caf4565fd7/product-refinement-audit/history-375.png) | [Compact empty state](C:/Users/daniel/.codex/visualizations/2026/11/14/01a1da98-c094-7f30-a265-40caf4565fd7/product-refinement-audit/after/history-375.png) |
 | IsoTeFle, desktop | [Original layout](C:/Users/daniel/.codex/visualizations/2026/11/14/01a1da98-c094-7f30-a265-40caf4565fd7/product-refinement-audit/isotefle-1440.png) | [Batch A layout](C:/Users/daniel/.codex/visualizations/2026/11/14/01a1da98-c094-7f30-a265-40caf4565fd7/product-refinement-audit/after/isotefle-1440.png) |
 
-## IsoTeFle next batch
+## IsoTeFle audit findings carried into Batch B
 
 1. **P1 · Today and the selected plan.** On the synthetic training day, past sessions pushed today's review below the fold and opening a plan scrolled past the full week. Put today's status or paused draft first, and make the selected plan the immediate target. Keep eligible moves and skips under the existing rules. [Week](C:/Users/daniel/.codex/visualizations/2026/11/14/01a1da98-c094-7f30-a265-40caf4565fd7/product-refinement-audit/iso-training-day-390.png) · [Plan](C:/Users/daniel/.codex/visualizations/2026/11/14/01a1da98-c094-7f30-a265-40caf4565fd7/product-refinement-audit/iso-plan-390.png)
 2. **P1 · Runner.** Starting from a long plan landed below the movement and timer. Put focus on the runner heading or current movement and distinguish hold/stretch from rest controls by name. Keep the selected round and side explicit. Test elapsed time, skips, movement changes, and leaving by both Save & leave and global navigation. [Runner entry](C:/Users/daniel/.codex/visualizations/2026/11/14/01a1da98-c094-7f30-a265-40caf4565fd7/product-refinement-audit/iso-runner-390.png) · [Timer](C:/Users/daniel/.codex/visualizations/2026/11/14/01a1da98-c094-7f30-a265-40caf4565fd7/product-refinement-audit/iso-timer-390.png)
@@ -41,3 +41,23 @@ Relevant files are `IsoTeFle.tsx`, `isotefle.css`, `isotefleData.ts`, and `Calis
 - Chrome captures covered 375 × 812, 390 × 844, 430 × 932 and 1440 × 900. No document overflow in the representative views. The production Chromium harness passed 42 primary route/width checks, service-worker installation and update, offline reopening, synthetic journal and readiness saves, stale-tab protection, encrypted restore and rollback.
 - This baseline has no light theme switch. Installed iOS/Android experience, software keyboard, physical safe areas and real push delivery were not verified. Local Chromium verifies production PWA behavior without establishing device parity.
 - Product Design informed the focused audit. External references are carried from the prior audit. Mobbin and TinyFish were skipped as requested.
+
+## Batch B · Adaptive IsoTeFle
+
+The reference week still comes from the existing programme. The old overlap warning used gym calendar items and exercise-name patterns, even if nothing was logged. The suggestion now opens first. Weekly plan and History & progress remain separate views.
+
+| Rule | Result and evidence |
+| --- | --- |
+| Direct symptom flag, recent gym pain/discomfort substitution, a calisthenics observation stopped for discomfort, or a recent archived Jin Gu discomfort flag | Suggest rest. Suppress starts and keep a saved session paused when opened, with existing save/end controls available. The checkbox applies to this visit and is not a stored medical record. |
+| Recovery already selected or logged, a recovery-range check-in, or an open gym workout | Suggest rest or deferral. An open workout is shown as unfinished, not counted as completed activity. |
+| Logged complete or partial IsoTeFle work today | No extra session suggested. The session is never counted twice or turned into a gym or calisthenics record. |
+| Recorded gym overlap, multiple sources, caution check-in, or a relevant upcoming gym plan | Suggest deferring conditioning or reviewing an eligible mobility option. Gym overlap uses mappings for actual logged sets against broad programme areas. Plans use the same mapping but are listed separately. A calisthenics observation may refer to work already logged. |
+| Otherwise | Show a saved session for review, a neutral rest day, or the existing plan. Incomplete check-ins and missing logs never imply recovery. |
+
+The activity window is today and yesterday in the device's local calendar. It is a browsing heuristic, not a recovery interval. The app has no structured football record and does not interpret free-text notes, diagnose symptoms, or estimate tendon recovery. Missed work stays “Not logged” and is never added automatically. No new records or schema fields are written by recommendations.
+
+Review, rest, and decide later leave the programme unchanged. Move and skip explicitly confirm before the existing revision-checked write. Moves retain the original entry ID and keep rest-day, same-kind and adjacent-conditioning safeguards. A mobility alternative comes from the existing week and can only move into today if those checks pass. The runner focuses its heading when opened, names hold/stretch/rest controls separately, preserves explicit timer logging, and keeps saved sessions accessible. Comparison appears when two logs of the same session type exist. No new work, XP or skill advancement is assigned.
+
+Coverage includes the no-record case, future and incomplete data, mapped gym overlap, planned conflicts, full and partial logs, pause, rest preference, recorded discomfort, stale moves, reload consistency and no new journal records. The browser harness covers offline suggestions, cancelling and accepting a move, timed logging, save/reopen and partial history. Physical-device focus and notification behavior remain for the later verification batch.
+
+Batch B verification: 240 tests passed with no failures, skips or cancellations. Lint, production build, whitespace checks and the production Chromium harness passed.

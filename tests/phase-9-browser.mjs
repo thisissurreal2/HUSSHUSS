@@ -236,6 +236,9 @@ try {
   assert.equal(await page.evaluate("fetch('/api/github/status').then(r => r.status)"), 401)
   assert.ok(apiRequests.includes('/api/github/status'))
   outputs.push(['inventory', assets.size, [...assets.values()].reduce((sum, bytes) => sum + bytes.length, 0)])
+  await choose(page, 'IsoTeFle')
+  const isoSuggestion = await page.evaluate("document.querySelector('#iso-suggestion')?.textContent")
+  assert.ok(isoSuggestion)
 
   const responsive = []
   for (const width of [320, 375, 390, 430, 768, 1024, 1440]) {
@@ -263,6 +266,9 @@ try {
   await page.open()
   await until(() => page.evaluate("document.body.innerText.includes('Offline. Your local records')"), 'offline status')
   outputs.push(['offline application open ms', Math.round(performance.now() - offlineStart)])
+  await choose(page, 'IsoTeFle')
+  assert.equal(await page.evaluate("document.querySelector('#iso-suggestion')?.textContent"), isoSuggestion)
+  outputs.push(['IsoTeFle recommendation survives an offline reload', 'pass'])
   await choose(page, 'Measurements')
   await until(() => page.evaluate("document.querySelector('.measurement-primary-button')?.disabled === false"), 'measurement editor')
   await page.click('Save measurement session')
@@ -418,6 +424,48 @@ try {
   await until(() => page.evaluate("document.body.innerText.includes('73.5')"), 'rollback restored later record')
   assert.deepEqual(page.errors, [])
   outputs.push(['keyboard focus, offline journal draft and readiness, reconnection, encrypted backup, wrong passphrase, restore and rollback', 'pass'])
+  // Use a fixed synthetic Thursday for the plan and timer flow, regardless of when this is run.
+  const isoPage = await tab(debug)
+  await isoPage.call('Page.enable')
+  await isoPage.call('Page.addScriptToEvaluateOnNewDocument', { source: `
+    const NativeDate = window.Date;
+    const delta = new NativeDate(2026, 11, 3, 12).getTime() - NativeDate.now();
+    window.Date = class extends NativeDate {
+      constructor(...args) { super(...(args.length ? args : [NativeDate.now() + delta])); }
+      static now() { return NativeDate.now() + delta; }
+    };
+  ` })
+  await isoPage.open()
+  await isoPage.call('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: false })
+  await choose(isoPage, 'IsoTeFle')
+  await isoPage.evaluate("document.querySelector('.iso-alternative').click()")
+  await isoPage.evaluate('window.confirmations = 0; window.confirm = () => { window.confirmations++; return false }')
+  await isoPage.click('Reschedule')
+  assert.equal(await isoPage.evaluate('window.confirmations'), 1)
+  assert.match(await isoPage.evaluate("document.querySelector('[aria-label=\"Session plan\"]').textContent"), /Fri, Dec 4/)
+  await isoPage.evaluate('window.confirm = () => { window.confirmations++; return true }')
+  await isoPage.click('Reschedule')
+  await until(() => isoPage.evaluate("!document.querySelector('[aria-label=\"Session plan\"]')"), 'confirmed move settles')
+  assert.equal(await isoPage.evaluate('window.confirmations'), 2)
+  await isoPage.click('Weekly plan', '.isotefle-view-tabs button')
+  assert.match(await isoPage.evaluate("document.querySelector('.iso-today').textContent"), /Lower Body Flexibility & Mobility/)
+  await isoPage.evaluate("[...document.querySelectorAll('.iso-today .iso-day-entry')].find(row => row.textContent.includes('Lower Body Flexibility & Mobility')).querySelector('button').click()")
+  await isoPage.click('Start session')
+  await until(() => isoPage.evaluate("document.activeElement === document.querySelector('.isotefle-session h2')"), 'runner focus after start')
+  await isoPage.click('Start stretch timer')
+  await delay(1200)
+  await isoPage.click('Pause stretch timer')
+  await isoPage.click('Log elapsed time')
+  await until(() => isoPage.evaluate("document.querySelector('.iso-progress span').textContent.startsWith('1 of')"), 'timed entry logged')
+  await isoPage.click('Save & leave')
+  await until(() => isoPage.evaluate("document.querySelector('.iso-resume')?.textContent.includes('1 of')"), 'saved session summary')
+  await isoPage.click('Open paused session')
+  await until(() => isoPage.evaluate("document.querySelector('.iso-progress span').textContent.includes('Paused')"), 'paused session preserved')
+  await isoPage.click('End session')
+  await until(() => isoPage.evaluate("document.querySelector('.iso-history-month')?.textContent.includes('Partial')"), 'partial record after end')
+  assert.deepEqual(isoPage.errors, [])
+  isoPage.close()
+  outputs.push(['IsoTeFle mobility alternative, explicit cancel/confirm, runner focus, timer, paused draft and partial history', 'pass'])
   if (fallbackDirectory) {
     const beforeFallback = await page.evaluate(databaseDump)
     assert.ok(beforeFallback.stores.recovery.length)

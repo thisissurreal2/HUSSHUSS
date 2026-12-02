@@ -13,6 +13,12 @@
 .iso-panel { display: grid; gap: 12px; min-width: 0; padding: clamp(12px, 3vw, 24px); overflow-wrap: anywhere; }
 .iso-panel h2, .iso-panel h3, .iso-panel h4, .iso-panel p { margin: 0; }
 .iso-panel p, .iso-panel small { color: var(--muted); }
+.iso-recommendation { border-inline-start: 3px solid var(--cyan); }
+.iso-recommendation .iso-uncertainty { font-size: .875rem; }
+.iso-recommendation .iso-alternative { justify-self: start; text-align: start; }
+.iso-symptom { display: flex; align-items: center; gap: 10px; min-height: 44px; }
+.iso-symptom input { flex: 0 0 auto; accent-color: var(--cyan); }
+.iso-panel h2[tabindex="-1"] { scroll-margin-top: 80px; }
 .iso-day { display: grid; grid-template-columns: minmax(92px, .26fr) minmax(0, 1fr); gap: 4px 14px; align-items: center; border-block-start: 1px solid var(--line-soft); padding-block: 7px; }
 .iso-day-entry { grid-column: 2; display: flex; justify-content: space-between; flex-wrap: wrap; align-items: center; gap: 8px; }
 .iso-day time, .iso-day small, .iso-plan span, .iso-progress { font: 600 11px/1.5 var(--font-mono); }

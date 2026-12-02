@@ -1,5 +1,3 @@
-import { getScheduledWorkoutForDate } from './workouts'
-
 type Focus = 'Strength' | 'Loading' | 'Stability' | 'Balance' | 'Flexibility' | 'Mobility'
 export type Movement = {
   id: string
@@ -147,18 +145,6 @@ export function finishSession(session: Session, now = Date.now()): Record | null
   return { ...session, timer: null, rest: null, endedAt: Math.max(now, session.startedAt),
     duration: Math.floor(Math.max(0, (session.pausedAt ?? now) - session.startedAt - session.pausedMs) / 1000),
     status: done === total ? 'completed' : 'partial' }
-}
-export function gymOverlap(entry: Entry): string[] {
-  if (isoTemplates[entry.template].kind !== 'Conditioning') return []
-  const groups = { upper: /press|raise|triceps|curl|pull|row|carry/i, lower: /squat|leg press|leg curl|calf|deadlift|lunge/i,
-    posterior: /deadlift|leg curl|bridge|row|pull|push.up|press|carry|wrist/i }
-  const pattern = groups[entry.template as keyof typeof groups]
-  return [-1, 0, 1].flatMap(offset => {
-    const gym = getScheduledWorkoutForDate(isoDay(isoOffset(entry.date, offset)))
-    const movements = gym?.exercises.filter(x => pattern.test(x.name)) ?? []
-    return movements.length && gym ? [gym.name + ' (' + (offset === 0 ? 'same day' : offset < 0 ? 'day before' : 'day after')
-      + ') · ' + movements.map(x => x.name).join(', ')] : []
-  })
 }
 export function canMove(entry: Entry, date: string, today: string, entries: Entry[]) {
   const kind = isoTemplates[entry.template].kind
