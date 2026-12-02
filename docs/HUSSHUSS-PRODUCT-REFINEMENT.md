@@ -61,3 +61,17 @@ Review, rest, and decide later leave the programme unchanged. Move and skip expl
 Coverage includes the no-record case, future and incomplete data, mapped gym overlap, planned conflicts, full and partial logs, pause, rest preference, recorded discomfort, stale moves, reload consistency and no new journal records. The browser harness covers offline suggestions, cancelling and accepting a move, timed logging, save/reopen and partial history. Physical-device focus and notification behavior remain for the later verification batch.
 
 Batch B verification: 240 tests passed with no failures, skips or cancellations. Lint, production build, whitespace checks and the production Chromium harness passed.
+
+## Batch C · Release acceptance
+
+The Today hero keeps the mascot and drops its decorative copy. The desktop sidebar keeps the local-storage notice and drops the motivational panel. The IsoTeFle runner puts the current round and side above the movement timer.
+
+- The pain or injury checkbox now carries across navigation and reload in the same browser tab on the same local date. It stays out of workout records and backups. If tab storage is unavailable, it lasts while the page is open. Other tabs and devices do not share the checkbox. Existing logged discomfort still feeds the recommendation independently. The weekly plan cannot start a session while the safeguard applies. Saved work remains available to review, save or end. Resume, training controls and handstand advancement are blocked.
+- A collapsed seven-day view groups recorded gym work, completed or partial IsoTeFle sessions and Calisthenics Journey observations by date. It is read-only and appears when records exist. Observations can describe the same work as a session. Neither the seven-day view nor missing logs measure recovery. Recommendations retain their two-day lookback and separate reference plans. Football logging is deferred because there is no structured football record.
+- Browser artwork and layout evidence is in the local visualizations folder under `product-refinement-audit/batch-c`. It includes all six destinations at 390 × 844, the IsoTeFle runner and recorded activity, and Today at 375 × 812, 430 × 932 and 1440 × 900. Running the production harness with `HUSSHUSS_QA_SCREENSHOTS` set recreates these captures with a disposable profile.
+
+The built-in Browser verified the weekly plan, gym start, set logging, resume, substitution picker and Backup & recovery entry. The production Chromium harness passed 42 navigation and viewport combinations with no document overflow. It also passed offline reopen, stale-write rejection, encrypted restore and rollback, the v3 upgrade, and the v4 network fallback and return. The IsoTeFle scenario covered explicit rescheduling, timed logging, paused-session recovery, partial history, the seven-day summary, and the symptom safeguard after navigation and reload.
+
+Final verification: 240 tests passed with no failures, skips or cancellations. Lint passed with zero warnings. Production and v4 fallback builds and Git whitespace checks passed.
+
+Local acceptance uses synthetic records. Physical iPhone and Android installation, safe areas and keyboard behavior, real push delivery, hosted fallback and live GitHub/Cloudflare behavior still require the checks in [release verification](release-verification.md). Preview the verified branch in isolation before requesting production approval.

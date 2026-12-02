@@ -6,9 +6,17 @@ import {
   type Entry, type IsoData, type Movement, type PartLog, type Session, type Timer,
 } from './isotefleData'
 import { canRescheduleIso, editableIsoEntry, getIsoRecommendation, isoEntriesOn } from './isoRecommendations'
+import { getSkillTrainingContext } from './skillTrainingContext'
 import './isotefle.css'
 
 type Save = (change: (data: IsoData) => IsoData, committed?: boolean) => Promise<boolean>
+const symptomKey = 'husshuss.iso.symptom-day'
+let inMemorySymptomDay: string | null = null
+
+function readSymptomDay() {
+  try { return sessionStorage.getItem(symptomKey) }
+  catch { return inMemorySymptomDay }
+}
 const dateLabel = (date: string) => isoDay(date).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' })
 const clock = (seconds: number) => `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`
 const label = (m: Movement) => `${m.min === m.max ? m.min : m.min + '–' + m.max} ${m.unit === 'reps' ? 'reps' : 'sec'}${m.parts.length > 1 ? ' per side' + (m.parts.length === 4 ? ' and direction' : '') : ''}`
@@ -20,7 +28,10 @@ export function IsoTeFlePage({ data, now, onChange }: {
   now: Date
   onChange: (change: (current: AppData) => AppData, displayAfterSave?: boolean) => Promise<boolean>
 }) {
-  const today = dateKey(now)
+  const [lastEndedAt, setLastEndedAt] = useState(0)
+  // A session may be recorded between the app clock's minute ticks.
+  const observedAt = new Date(Math.max(now.getTime(), lastEndedAt))
+  const today = dateKey(observedAt)
   const iso = data.isoTeFle ?? initialIso()
   const [view, setView] = useState<'today' | 'week' | 'history'>('today')
   const [running, setRunning] = useState(false)
@@ -30,17 +41,32 @@ export function IsoTeFlePage({ data, now, onChange }: {
   const [moveDate, setMoveDate] = useState('')
   const [ready, setReady] = useState(false)
   const [comparison, setComparison] = useState('')
-  const [symptoms, setSymptoms] = useState(false)
+  const [symptomDay, setSymptomDay] = useState(readSymptomDay)
   const [resting, setResting] = useState(false)
   const runnerHeading = useRef<HTMLHeadingElement>(null)
   const planHeading = useRef<HTMLHeadingElement>(null)
   useEffect(() => { if (planning) planHeading.current?.focus() }, [planning])
   useEffect(() => { if (running) runnerHeading.current?.focus() }, [running])
-  const recommendation = getIsoRecommendation(data, iso, now, symptoms)
+  const symptoms = symptomDay === today
+  const recommendation = getIsoRecommendation(data, iso, observedAt, symptoms)
+  const recordedDays = view === 'today' && !running ? getSkillTrainingContext(data, observedAt).days.filter(
+    day => day.gym.length || day.iso.length || day.observations.length,
+  ) : []
   const todayPlan = recommendation.entry
   const monday = isoOffset(today, -((isoDay(today).getDay() + 6) % 7))
   const days = Array.from({ length: 7 }, (_, i) => isoOffset(monday, i))
   const since = iso.since || today
+
+  function reportSymptoms(reported: boolean) {
+    const day = reported ? today : null
+    inMemorySymptomDay = day
+    setSymptomDay(day)
+    if (reported) setReady(false)
+    try {
+      if (day) sessionStorage.setItem(symptomKey, day)
+      else sessionStorage.removeItem(symptomKey)
+    } catch { /* The in-memory report still applies while the app stays open. */ }
+  }
 
   const save: Save = async (change, committed) => {
     setNotice('')
@@ -75,9 +101,10 @@ export function IsoTeFlePage({ data, now, onChange }: {
     const id = iso.active.id
     if (await save(current => {
       if (current.active?.id !== id) return current
-      const latest = finishSession(current.active)
+      const latest = finishSession(current.active, record?.endedAt)
       return { ...current, active: null, history: latest ? [latest, ...current.history] : current.history }
     }, true)) {
+      if (record) setLastEndedAt(record.endedAt)
       setRunning(false)
       setView(record ? 'history' : 'today')
     }
@@ -144,26 +171,26 @@ export function IsoTeFlePage({ data, now, onChange }: {
         if (await updateActive(current => current.pausedAt === null ? pauseSession(current) : current, true)) setRunning(false)
       }} /> : <>
       {view === 'today' && <section className="panel iso-panel iso-recommendation" aria-labelledby="iso-suggestion">
-        <span className="eyebrow">TODAY · SUGGESTED NEXT STEP</span>
-        <h2 id="iso-suggestion">{resting ? 'Rest today' : recommendation.title}</h2>
-        <p>{resting ? 'The plan stays in place. There is nothing to make up.' : recommendation.reason}</p>
+        <span className="eyebrow">SUGGESTED NEXT STEP</span>
+        <h2 id="iso-suggestion">{resting && !recommendation.symptomReport ? 'Rest today' : recommendation.title}</h2>
+        <p>{resting && !recommendation.symptomReport ? 'The plan stays in place. There is nothing to make up.' : recommendation.reason}</p>
         {recommendation.evidence[0] && <p>{recommendation.evidence[0]}</p>}
         <div className="iso-actions">
           {!resting && !iso.active && !recommendation.symptomReport && todayPlan &&
             <button className="button-secondary" type="button" onClick={() => plan(todayPlan)}>
               {recommendation.kind === 'rest' || recommendation.kind === 'gentle' ? 'Review or defer plan' : 'Review today’s plan'}
             </button>}
-          <button className={resting ? 'button-secondary' : 'button-text'} type="button" onClick={() => {
+          {!recommendation.symptomReport && <button className={resting ? 'button-secondary' : 'button-text'} type="button" onClick={() => {
             setResting(!resting)
             setPlanning(null)
-          }}>{resting ? 'See options' : 'Rest today'}</button>
+          }}>{resting ? 'See options' : 'Rest today'}</button>}
         </div>
         {!resting && !iso.active && recommendation.alternatives.map(entry => (
           <button className="button-secondary iso-alternative" key={entry.id} type="button" onClick={() => plan(entry)}>
             Review mobility · {isoTemplates[entry.template].name}
           </button>
         ))}
-        <label className="iso-symptom"><input type="checkbox" checked={symptoms} onChange={event => setSymptoms(event.currentTarget.checked)} />
+        <label className="iso-symptom"><input type="checkbox" checked={symptoms} onChange={event => reportSymptoms(event.currentTarget.checked)} />
           I have pain or an injury concern today
         </label>
         <details className="gym-disclosure">
@@ -190,6 +217,16 @@ export function IsoTeFlePage({ data, now, onChange }: {
             onClick={() => { setPlanning(null); setView(id) }}>{label}</button>
         ))}
       </nav>
+      {view === 'today' && recordedDays.length > 0 && <details className="panel iso-panel gym-disclosure iso-secondary">
+        <summary>Recorded activity · last 7 days</summary>
+        <p>Only logged activity appears here. Skill observations can describe the same activity as a session.</p>
+        <ul className="iso-plan">{recordedDays.map(day => <li key={day.date}>
+          <strong><time dateTime={day.date}>{dateLabel(day.date)}</time></strong>
+          {day.gym.length > 0 && <span>Gym · {day.gym.join(', ')}</span>}
+          {day.iso.length > 0 && <span>IsoTeFle · {day.iso.join(', ')}</span>}
+          {day.observations.length > 0 && <span>Skill observations · {day.observations.join(', ')}</span>}
+        </li>)}</ul>
+      </details>}
       {planning && <section className="panel iso-panel" aria-label="Session plan">
         <div className="iso-split"><h2 ref={planHeading} tabIndex={-1}>{isoTemplates[planning.template].name}</h2>
           <button className="button-secondary" onClick={() => setPlanning(null)}>Close plan</button></div>
@@ -235,12 +272,12 @@ export function IsoTeFlePage({ data, now, onChange }: {
           <p>Prepare your wrists, push actively through the hands, elevate your shoulders and keep your ribs stacked over your pelvis. Stay at your current level or step down if your wrists or shoulders are uncomfortable.</p>
           <ol className="iso-plan">{handstands.map((m, i) => <li key={m.id}><span>{m.sets} sets · {label(m)}{iso.level === i + 1 ? ' · Current level' : ''}</span>
             <strong>{m.name}</strong>
-            {iso.level !== i + 1 && <button className="button-secondary" disabled={i >= iso.level && (!ready || i !== iso.level ||
+            {iso.level !== i + 1 && <button className="button-secondary" disabled={i >= iso.level && (recommendation.symptomReport || !ready || i !== iso.level ||
               !iso.history.some(session => session.exercises.some(ex => ex.movement.id === handstands[iso.level - 1].id &&
                 ex.rounds.every(round => round.every(p => p.done && (p.value ?? 0) >= handstands[iso.level - 1].min)))))}
               onClick={() => void save(current => ({ ...current, level: i + 1 }), true).then(ok => { if (ok) setReady(false) })}>Use level {i + 1}</button>}
           </li>)}</ol>
-          <label><input type="checkbox" checked={ready} onChange={event => setReady(event.currentTarget.checked)} /> My wrists and shoulders feel ready to progress</label>
+          <label><input type="checkbox" checked={ready} disabled={recommendation.symptomReport} onChange={event => setReady(event.currentTarget.checked)} /> My wrists and shoulders feel ready to progress</label>
           <small>Moving up requires all three sets at the current level’s minimum duration.</small>
         </details>
       </> : view === 'history' && <section className="panel iso-panel">
@@ -334,6 +371,7 @@ function Runner({ session, history, save, busy, onEnd, onLeave, headingRef, symp
   const ex = session.exercises[session.index]
   const m = ex.movement
   const paused = session.pausedAt !== null
+  const trainingDisabled = paused || busy || symptoms
   const template = isoTemplates[session.entry.template]
   const roundMode = template.kind === 'Mobility'
   const { round: roundIndex, part: partIndex } = session
@@ -367,7 +405,7 @@ function Runner({ session, history, save, busy, onEnd, onLeave, headingRef, symp
       <span>{done} of {total} logged · {Math.round(100 * done / total)}%{paused ? ' · Paused' : ''}</span></div>
     <details className="gym-disclosure iso-jump"><summary>Movements · {session.index + 1} of {session.exercises.length}</summary>
     <div className="isotefle-exercise-navigation" aria-label="Movements">
-      {session.exercises.map((item, i) => <button key={item.movement.id} type="button" disabled={paused || busy}
+      {session.exercises.map((item, i) => <button key={item.movement.id} type="button" disabled={trainingDisabled}
         aria-label={item.movement.name + (item.skipped ? ', skipped' : item.rounds.every(round => round.every(p => p.done)) ? ', complete' : '')}
         aria-current={i === session.index ? 'step' : undefined} className={i === session.index ? 'current' : item.rounds.every(row => row.every(p => p.done)) ? 'done' : ''}
         onClick={() => move(i, roundMode ? roundIndex : 0)}><span>{i + 1}</span> {item.movement.name}</button>)}
@@ -377,15 +415,15 @@ function Runner({ session, history, save, busy, onEnd, onLeave, headingRef, symp
       <h3>{m.name}</h3>
       <p>{m.muscles} · {m.equipment}</p>
       <strong>{m.sets} {roundMode ? 'rounds' : 'sets'} · {label(m)}</strong>
-      <p className="iso-safety">Breathe steadily and stop if joint or tendon pain increases.</p>
+      <p className="iso-safety">Breathe steadily. Stop if you feel joint or tendon pain.</p>
+      {m.unit !== 'reps' && <p className="performance-note">Timing {roundMode ? 'round' : 'set'} {roundIndex + 1}{m.parts.length > 1 ? ' · ' + m.parts[partIndex] : ''}</p>}
       {m.unit !== 'reps' && <TimerControl title={m.unit === 'stretch' ? 'Stretch timer' : 'Hold timer'} timer={currentTimer}
-        now={now} disabled={paused || busy || ex.skipped || Boolean(timedPart.skipped)} target={m.min}
+        now={now} disabled={trainingDisabled || ex.skipped || Boolean(timedPart.skipped)} target={m.min}
         onChange={timer => void save(current => ({ ...current, timer: timer ? { ...timer, key } : null,
           rest: timer?.startedAt != null ? pauseTimer(current.rest, Date.now()) : current.rest }))}
         onLog={value => void save(current => ({
           ...setPart(current, roundIndex, partIndex, { value, done: true }), timer: null,
         }))} />}
-      {m.unit !== 'reps' && <p className="performance-note">Timing {roundMode ? 'round' : 'set'} {roundIndex + 1}{m.parts.length > 1 ? ' · ' + m.parts[partIndex] : ''}</p>}
       <a className="gym-rest-link iso-rest-link" href="#iso-rest-timer">Rest timer · {clock(Math.floor(elapsed(session.rest, now) / 1000))}</a>
       <details className="gym-disclosure iso-reference"><summary>Technique{prev ? ' and previous entries' : ''}</summary>
         <p>{m.cue}</p>{prev && <p>Previous · {summarize(prev)}</p>}
@@ -395,37 +433,37 @@ function Runner({ session, history, save, busy, onEnd, onLeave, headingRef, symp
         {round.map((p, j) => <div key={j} className={`iso-part ${p.done ? 'iso-done' : p.skipped ? 'iso-skipped' : ''}`}>
           {m.parts.length > 1 && <strong className="iso-side-name">{m.parts[j]}</strong>}
           {m.unit !== 'reps' && <button type="button" className="button-secondary"
-            disabled={paused || busy || ex.skipped || p.skipped || (currentTimer !== null && (roundIndex !== i || partIndex !== j))}
+            disabled={trainingDisabled || ex.skipped || p.skipped || (currentTimer !== null && (roundIndex !== i || partIndex !== j))}
           aria-pressed={roundIndex === i && partIndex === j} onClick={() => void save(current => ({ ...current, round: i, part: j }))}>Time entry</button>}
           <label>{m.unit === 'reps' ? 'Reps' : 'Seconds'}<input type="number" inputMode="numeric" min="1" max="86400"
-            disabled={paused || busy || ex.skipped || p.skipped} value={p.value ?? ''} onChange={e => {
+            disabled={trainingDisabled || ex.skipped || p.skipped} value={p.value ?? ''} onChange={e => {
               const n = e.currentTarget.valueAsNumber
               if (e.currentTarget.value === '' || (Number.isInteger(n) && n >= 1 && n <= 86400)) edit(i, j, { value: Number.isNaN(n) ? null : n })
             }} /></label>
           {m.load && <label>Load (kg)<input type="number" inputMode="decimal" min="0" max="1000" step="any"
-            disabled={paused || busy || ex.skipped || p.skipped} value={p.load ?? ''} onChange={e => {
+            disabled={trainingDisabled || ex.skipped || p.skipped} value={p.load ?? ''} onChange={e => {
               const n = e.currentTarget.valueAsNumber
               if (e.currentTarget.value === '' || (n >= 0 && n <= 1000)) edit(i, j, { load: Number.isNaN(n) ? null : n })
             }} /></label>}
-          {m.equipment === 'Light band' && <label>Band resistance<input value={p.resistance} maxLength={80} disabled={paused || busy || ex.skipped || p.skipped}
+          {m.equipment === 'Light band' && <label>Band resistance<input value={p.resistance} maxLength={80} disabled={trainingDisabled || ex.skipped || p.skipped}
             onChange={e => edit(i, j, { resistance: e.currentTarget.value })} /></label>}
           <button type="button" className={p.done ? 'button-primary' : 'button-secondary'} aria-pressed={p.done}
-            disabled={paused || busy || ex.skipped || p.skipped || p.value === null} onClick={() => edit(i, j, { done: !p.done })}>{p.done ? 'Done ✓' : 'Mark done'}</button>
-          {!p.done && <button type="button" className="button-text" disabled={paused || busy || ex.skipped
+            disabled={trainingDisabled || ex.skipped || p.skipped || p.value === null} onClick={() => edit(i, j, { done: !p.done })}>{p.done ? 'Done ✓' : 'Mark done'}</button>
+          {!p.done && <button type="button" className="button-text" disabled={trainingDisabled || ex.skipped
             || (currentTimer !== null && roundIndex === i && partIndex === j)}
             onClick={() => edit(i, j, { skipped: !p.skipped })}>{p.skipped ? 'Undo skip' : 'Skip entry'}</button>}
         </div>)}
       </fieldset>)}
       <div className="iso-actions">
-        <button type="button" className="button-secondary" disabled={paused || busy} onClick={() => void save(current => ({
+        <button type="button" className="button-secondary" disabled={trainingDisabled} onClick={() => void save(current => ({
           ...current, timer: null, exercises: current.exercises.map((item, i) => i === current.index ? { ...item, skipped: !item.skipped } : item),
         }))}>{ex.skipped ? 'Undo skip' : 'Skip movement'}</button>
-        {(next || (roundMode && roundIndex + 1 < m.sets)) && <button type="button" className="button-primary" disabled={paused || busy}
+        {(next || (roundMode && roundIndex + 1 < m.sets)) && <button type="button" className="button-primary" disabled={trainingDisabled}
           onClick={() => next ? move(session.index + 1, roundMode ? roundIndex : 0) : move(0, roundIndex + 1)}>
           {next ? 'Next · ' + next.movement.name : 'Next round'}</button>}
       </div>
     </article>
-    <div id="iso-rest-timer" tabIndex={-1}><TimerControl title="Rest timer" timer={session.rest} now={now} disabled={paused || busy}
+    <div id="iso-rest-timer" tabIndex={-1}><TimerControl title="Rest timer" timer={session.rest} now={now} disabled={trainingDisabled}
       target={roundMode ? undefined : 60} onChange={rest => void save(current => ({ ...current, rest,
         timer: rest?.startedAt != null ? pauseTimer(current.timer, Date.now()) : current.timer }))} /></div>
     <button type="button" className="button-secondary" disabled={busy} onClick={onEnd}>{done === total ? 'Finish workout' : 'End session'}</button>

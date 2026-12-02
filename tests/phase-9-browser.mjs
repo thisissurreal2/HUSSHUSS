@@ -3,13 +3,20 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { extname, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 
 const executable = process.argv[2]
+const screenshotDirectory = process.env.HUSSHUSS_QA_SCREENSHOTS
+async function capture(page, name) {
+  if (!screenshotDirectory) return
+  await mkdir(screenshotDirectory, { recursive: true })
+  const { data } = await page.call('Page.captureScreenshot', { format: 'png' })
+  await writeFile(join(screenshotDirectory, name + '.png'), Buffer.from(data, 'base64'))
+}
 assert.ok(executable, 'Pass the path of a Chromium browser executable.')
 const profile = await mkdtemp(join(tmpdir(), 'husshuss-phase9-'))
 const file = (name) => readFile(new URL('../dist/' + name, import.meta.url))
@@ -241,18 +248,23 @@ try {
   assert.ok(isoSuggestion)
 
   const responsive = []
-  for (const width of [320, 375, 390, 430, 768, 1024, 1440]) {
-    await page.call('Emulation.setDeviceMetricsOverride', { width, height: 844, deviceScaleFactor: 1, mobile: false })
+  for (const [width, height] of [[320, 844], [375, 812], [390, 844], [430, 932], [768, 844], [1024, 844], [1440, 900]]) {
+    await page.call('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false })
+    await until(() => page.evaluate(`innerWidth === ${width} && innerHeight === ${height}`), 'viewport updated')
     for (const route of ['Today', 'Train', 'IsoTeFle', 'History', 'Progress', width < 768 ? 'Body' : 'Measurements']) {
       try { await choose(page, route) } catch {
         if (!['Body', 'Measurements'].includes(route)) throw new Error('Missing destination ' + route)
         await choose(page, route === 'Body' ? 'Measurements' : 'Body')
       }
-      await page.evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))')
+      await page.evaluate('document.fonts.ready.then(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true)))))')
       const extra = await page.evaluate('document.documentElement.scrollWidth - innerWidth')
       responsive.push({ width, route, overflow: extra })
+      if (width === 390 || (route === 'Today' && [375, 430, 1440].includes(width))) {
+        await capture(page, `${width}x${height}-${route.toLowerCase()}`)
+      }
     }
   }
+  assert.deepEqual(responsive.filter(row => row.overflow > 0), [])
   outputs.push(['responsive cases', responsive.length, responsive.filter(row => row.overflow > 0)])
 
   const stale = await tab(debug)
@@ -447,6 +459,16 @@ try {
   await isoPage.click('Reschedule')
   await until(() => isoPage.evaluate("!document.querySelector('[aria-label=\"Session plan\"]')"), 'confirmed move settles')
   assert.equal(await isoPage.evaluate('window.confirmations'), 2)
+  await isoPage.evaluate("document.querySelector('.iso-symptom input').click()")
+  await choose(isoPage, 'Train')
+  await choose(isoPage, 'IsoTeFle')
+  assert.equal(await isoPage.evaluate("document.querySelector('#iso-suggestion').textContent"), 'Rest for now')
+  await isoPage.click('Weekly plan', '.isotefle-view-tabs button')
+  await isoPage.evaluate("document.querySelector('.iso-today .iso-day-entry button').click()")
+  assert.match(await isoPage.evaluate("document.querySelector('[aria-label=\"Session plan\"]').textContent"), /pain or an injury concern/)
+  assert.equal(await isoPage.evaluate("[...document.querySelectorAll('button')].some(button => button.textContent.trim() === 'Start session')"), false)
+  await isoPage.click('Suggestion', '.isotefle-view-tabs button')
+  await isoPage.evaluate("document.querySelector('.iso-symptom input').click()")
   await isoPage.click('Weekly plan', '.isotefle-view-tabs button')
   assert.match(await isoPage.evaluate("document.querySelector('.iso-today').textContent"), /Lower Body Flexibility & Mobility/)
   await isoPage.evaluate("[...document.querySelectorAll('.iso-today .iso-day-entry')].find(row => row.textContent.includes('Lower Body Flexibility & Mobility')).querySelector('button').click()")
@@ -457,15 +479,32 @@ try {
   await isoPage.click('Pause stretch timer')
   await isoPage.click('Log elapsed time')
   await until(() => isoPage.evaluate("document.querySelector('.iso-progress span').textContent.startsWith('1 of')"), 'timed entry logged')
+  await capture(isoPage, '390x844-isotefle-runner')
   await isoPage.click('Save & leave')
   await until(() => isoPage.evaluate("document.querySelector('.iso-resume')?.textContent.includes('1 of')"), 'saved session summary')
   await isoPage.click('Open paused session')
   await until(() => isoPage.evaluate("document.querySelector('.iso-progress span').textContent.includes('Paused')"), 'paused session preserved')
+  await isoPage.click('Save & leave')
+  await until(() => isoPage.evaluate("!!document.querySelector('.iso-resume')"), 'saved session closed')
+  await isoPage.click('Suggestion', '.isotefle-view-tabs button')
+  await isoPage.evaluate("document.querySelector('.iso-symptom input').click()")
+  await isoPage.open()
+  await choose(isoPage, 'IsoTeFle')
+  assert.equal(await isoPage.evaluate("document.querySelector('.iso-symptom input').checked"), true)
+  await isoPage.click('View saved work')
+  assert.equal(await isoPage.evaluate("[...document.querySelectorAll('button')].find(button => button.textContent === 'Resume session').disabled"), true)
+  assert.equal(await isoPage.evaluate("[...document.querySelectorAll('button')].find(button => button.textContent.includes('Start stretch timer')).disabled"), true)
+  await isoPage.evaluate('window.confirm = () => true')
   await isoPage.click('End session')
   await until(() => isoPage.evaluate("document.querySelector('.iso-history-month')?.textContent.includes('Partial')"), 'partial record after end')
+  await isoPage.click('Suggestion', '.isotefle-view-tabs button')
+  await until(() => isoPage.evaluate("!!document.querySelector('#iso-suggestion')"), 'suggestion after completion')
+  assert.match(await isoPage.evaluate("document.querySelector('.iso-secondary')?.textContent ?? document.querySelector('main').innerText"), /Lower Body Flexibility & Mobility · partial record/)
+  await isoPage.evaluate("document.querySelector('.iso-secondary summary').click()")
+  await capture(isoPage, '390x844-isotefle-recorded-activity')
   assert.deepEqual(isoPage.errors, [])
   isoPage.close()
-  outputs.push(['IsoTeFle mobility alternative, explicit cancel/confirm, runner focus, timer, paused draft and partial history', 'pass'])
+  outputs.push(['IsoTeFle explicit reschedule, runner focus, timer, paused draft, partial history and symptom safeguards across navigation and reload', 'pass'])
   if (fallbackDirectory) {
     const beforeFallback = await page.evaluate(databaseDump)
     assert.ok(beforeFallback.stores.recovery.length)

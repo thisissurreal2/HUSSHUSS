@@ -868,14 +868,6 @@ function App() {
 
         <div className="sidebar-spacer" />
 
-        <div className="sidebar-note">
-          <div className="note-icon">
-            <Icon name="moon" size={17} />
-          </div>
-          <p>Rest is part of the work.</p>
-          <span>Take the day you need.</span>
-        </div>
-
         <div className="sidebar-footer">
           <span className="status-dot" />
           PRIVATE · STORED ON THIS DEVICE
@@ -1335,13 +1327,7 @@ function Overview({
         </div>
 
         <div className="hero-campaign-mark" aria-hidden="true">
-          <span className="campaign-mark-top">
-            HUSHHUSS · FIELD NOTES
-          </span>
           <BrandMark variant="hero" />
-          <span className="campaign-mark-bottom">
-            TRAIN WITH INTENTION
-          </span>
         </div>
 
         <div className="hero-foot">
